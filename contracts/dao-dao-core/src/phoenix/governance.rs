@@ -87,7 +87,7 @@ pub(super) fn check_seat(deps: Deps, seat: &GovernanceSeat) -> StdResult<u64> {
     require(
         info.code_id == seat.code_id
             && (info.admin.is_none() || info.admin.as_deref() == Some(GOV)),
-        "unexpected governance seat code or admin",
+        "unexpected seat code or admin",
     )?;
     let cfg: SeatConfig = deps
         .querier
@@ -155,7 +155,7 @@ pub(super) fn set_seat(deps: DepsMut, seat: Option<GovernanceSeat>) -> StdResult
             current.ok_or_else(|| StdError::generic_err("no governance seat is stored"))?;
         require(
             !is_group_member(deps.as_ref(), &current.address)?,
-            "remove the governance seat from the group before clearing it",
+            "unseat before clearing the seat",
         )?;
         SEAT.remove(deps.storage);
         return Ok(Response::new()
@@ -175,7 +175,7 @@ pub(super) fn set_seat(deps: DepsMut, seat: Option<GovernanceSeat>) -> StdResult
         };
         require(
             !previous_seated && !seated,
-            "the seat address can change only while neither address is a group member",
+            "unseat before changing the seat address",
         )?;
     }
     SEAT.save(deps.storage, &seat)?;
@@ -365,7 +365,7 @@ pub(super) fn configure_voting_seat(
         if let Duration::Height(voting_blocks) = cfg.max_voting_period {
             require(
                 voting_blocks > response_blocks,
-                "voting period must outlast governance response window",
+                "voting period must outlast response window",
             )?;
         }
         cfg.allow_revoting = false;
@@ -458,7 +458,7 @@ fn validate_roster(
     if chain_seated {
         require(
             matches!(directors.len(), 3..=4),
-            "expected three or four directors alongside the governance seat",
+            "expected three or four directors with the seat",
         )?;
     } else {
         require(
@@ -470,12 +470,12 @@ fn validate_roster(
         directors[0] + directors[1] < YES_WEIGHT.u128()
             && directors.iter().sum::<u128>() >= YES_WEIGHT.u128()
             && roster.values().map(|&w| u128::from(w)).sum::<u128>() <= u128::from(u64::MAX),
-        "weights must make the threshold reachable and require three directors",
+        "weights must need three directors to pass",
     )?;
     if chain_seated {
         require(
             roster.values().all(|&w| w == SEAT_WEIGHT),
-            "governance tie-breaking requires equal seat weights",
+            "tie-break needs equal seat weights",
         )?;
     }
     Ok(directors.len())

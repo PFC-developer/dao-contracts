@@ -142,7 +142,7 @@ fn seat_is_reapproved_after_its_code_changes() {
     assert!(sudo(deps.as_mut(), env.clone(), rotation.clone())
         .unwrap_err()
         .to_string()
-        .contains("unexpected governance seat code or admin"));
+        .contains("unexpected seat code or admin"));
     // Only the live code can be approved.
     assert!(sudo(
         deps.as_mut(),
@@ -182,7 +182,7 @@ fn seat_address_changes_and_clears_only_while_unseated() {
     assert!(sudo(deps.as_mut(), env.clone(), set(None))
         .unwrap_err()
         .to_string()
-        .contains("remove the governance seat from the group"));
+        .contains("unseat before clearing the seat"));
     assert_eq!(
         governance::SEAT.load(&deps.storage).unwrap(),
         seat(SEAT_CODE)
@@ -226,7 +226,7 @@ fn unapproved_seat_code_blocks_only_actions_that_keep_it_seated() {
     assert!(sudo(deps.as_mut(), env.clone(), keep)
         .unwrap_err()
         .to_string()
-        .contains("unexpected governance seat code or admin"));
+        .contains("unexpected seat code or admin"));
     let remove = update(
         &host,
         vec![MemberChange::Remove {
@@ -482,7 +482,7 @@ fn adoption_configures_voting_rules_for_a_governance_seat() {
             assert!(result
                 .unwrap_err()
                 .to_string()
-                .contains("must outlast governance response window"));
+                .contains("must outlast response window"));
         } else {
             let response = result.unwrap();
             let CosmosMsg::Wasm(WasmMsg::Execute { msg, .. }) = &response.messages[1].msg else {
@@ -517,7 +517,7 @@ fn veto_only_seat_is_recorded_without_a_ballot_and_can_be_seated_later() {
         assert!(migrate(deps.as_mut(), env, payload)
             .unwrap_err()
             .to_string()
-            .contains("veto-only seat must be the configured vetoer"));
+            .contains("veto-only seat must be the vetoer"));
     }
     let (mut deps, env, host, mut payload) = fixture(4);
     install_seats(&host);
@@ -594,7 +594,7 @@ fn governance_veto_requires_open_and_post_passage_windows() {
         assert!(migrate(deps.as_mut(), env, payload)
             .unwrap_err()
             .to_string()
-            .contains("must cover open and post-passage proposals"));
+            .contains("must cover open and timelocked proposals"));
     }
 
     for duration in [Duration::Time(1), Duration::Height(1)] {
@@ -638,7 +638,7 @@ fn default_build_refuses_a_veto_only_seat() {
     assert!(migrate(deps.as_mut(), env, payload)
         .unwrap_err()
         .to_string()
-        .contains("not enabled in this build"));
+        .contains("governance controls not in this build"));
 }
 
 #[cfg(feature = "phoenix-rotation")]
@@ -658,7 +658,7 @@ fn reapproving_a_seated_seat_reapplies_its_voting_rules() {
     assert!(sudo(deps.as_mut(), env.clone(), reapprove.clone())
         .unwrap_err()
         .to_string()
-        .contains("voting period must outlast governance response window"));
+        .contains("voting period must outlast response window"));
 
     let mut h = host.borrow_mut();
     h.config.max_voting_period = Duration::Height(7);

@@ -427,7 +427,7 @@ fn rejects_actionable_legacy_and_changed_proposal_count() {
     assert!(migrate(deps.as_mut(), env, payload)
         .unwrap_err()
         .to_string()
-        .contains("proposal count is below the reviewed count"));
+        .contains("proposal count below review"));
 }
 
 fn hook(deps: DepsMut, env: &Env, msgs: &[CosmosMsg]) -> StdResult<Response> {
@@ -464,7 +464,7 @@ fn guards_same_block_execution_and_first_new_proposal_snapshot() {
     assert!(hook(deps.as_mut(), &env, &msgs)
         .unwrap_err()
         .to_string()
-        .contains("proposal 2 predates the current membership"));
+        .contains("proposal 2 predates the membership"));
     host.borrow_mut().proposals[1].proposal.start_height = adoption_height + 1;
     assert!(hook(deps.as_mut(), &env, &msgs).is_ok());
 }

@@ -128,7 +128,7 @@ fn proposal_created_after_review_is_gated_instead_of_blocking_adoption() {
     assert!(hook(deps.as_mut(), &env, &stale)
         .unwrap_err()
         .to_string()
-        .contains("proposal 2 predates the current membership"));
+        .contains("proposal 2 predates the membership"));
     assert_eq!(gated(&deps), vec![2]);
 
     // The module records the failure. A new proposal carrying the same
@@ -233,7 +233,7 @@ fn settled_payload_is_usable_again_however_many_proposals_blocked_it() {
     assert!(hook(deps.as_mut(), &env, &shared)
         .unwrap_err()
         .to_string()
-        .contains("too many blocked proposals carry these messages"));
+        .contains("batch blocked by too many proposals"));
     settle(&host, rows);
     assert!(hook(deps.as_mut(), &env, &shared).is_ok());
     assert!(gated(&deps).is_empty());
@@ -427,7 +427,7 @@ fn only_executions_sharing_messages_with_too_many_blocked_proposals_fail() {
     assert!(hook(deps.as_mut(), &env, &shared)
         .unwrap_err()
         .to_string()
-        .contains("too many blocked proposals carry these messages"));
+        .contains("batch blocked by too many proposals"));
     assert!(hook(deps.as_mut(), &env, &fixture_msg("later")).is_ok());
 }
 
@@ -532,7 +532,7 @@ fn membership_update_gates_only_proposals_after_the_reviewed_count() {
     assert!(sudo(deps.as_mut(), env.clone(), update(later + 1))
         .unwrap_err()
         .to_string()
-        .contains("proposal count is below the reviewed count"));
+        .contains("proposal count below review"));
     assert!(sudo(deps.as_mut(), env.clone(), update(reviewed))
         .unwrap_err()
         .to_string()
@@ -598,7 +598,7 @@ fn execution_requests_a_reply_that_enforces_the_pinned_configuration() {
         .unwrap();
     assert!(check(deps.as_mut())
         .unwrap_err()
-        .contains("unexpected active proposal modules or code"));
+        .contains("unexpected proposal modules"));
     PROPOSAL_MODULES.remove(&mut deps.storage, second);
     ACTIVE_PROPOSAL_MODULE_COUNT
         .save(&mut deps.storage, &1)
@@ -661,7 +661,7 @@ fn ordinary_roster_updates_gate_proposals_from_the_previous_roster() {
     assert!(hook(deps.as_mut(), &env, &fixture_msg("nested proposal"))
         .unwrap_err()
         .to_string()
-        .contains("nested proposal execution blocked"));
+        .contains("nested execution after membership change"));
     let response = finish_guard(deps.as_mut(), &env).unwrap();
     assert_eq!(attribute(&response, "gated_proposals"), Some("2"));
     assert_eq!(gated(&deps), vec![open]);
@@ -700,7 +700,7 @@ fn ordinary_proposals_preserve_an_installed_seat_and_its_voting_rules() {
     assert!(finish_guard(deps.as_mut(), &env)
         .unwrap_err()
         .to_string()
-        .contains("changing governance seat membership requires governance"));
+        .contains("seat membership is reserved"));
     host.borrow_mut().members.push(member);
     host.borrow_mut().config.allow_revoting = true;
     assert!(finish_guard(deps.as_mut(), &env)
@@ -719,7 +719,7 @@ fn ordinary_proposals_preserve_an_installed_seat_and_its_voting_rules() {
     assert!(finish_guard(deps.as_mut(), &env)
         .unwrap_err()
         .to_string()
-        .contains("saved different voting settings"));
+        .contains("voting settings differ"));
     host.borrow_mut()
         .proposals
         .last_mut()
@@ -735,7 +735,7 @@ fn ordinary_proposals_preserve_an_installed_seat_and_its_voting_rules() {
     assert!(finish_guard(deps.as_mut(), &env)
         .unwrap_err()
         .to_string()
-        .contains("saved different voting settings"));
+        .contains("voting settings differ"));
     host.borrow_mut()
         .proposals
         .last_mut()
@@ -783,7 +783,7 @@ fn guard_checks_new_snapshots_against_protected_threshold_and_veto() {
             .veto = veto.clone();
     }
     let id = push_current();
-    let expected = format!("proposal {id} saved different threshold or veto rules");
+    let expected = format!("proposal {id} threshold or veto differs");
     assert!(finish_guard(deps.as_mut(), &env)
         .unwrap_err()
         .to_string()
@@ -823,7 +823,7 @@ fn guard_validates_roster_and_governance_can_repair_oversized_group() {
     assert!(finish_guard(deps.as_mut(), &env)
         .unwrap_err()
         .to_string()
-        .contains("require three directors"));
+        .contains("need three directors"));
     let mut h = host.borrow_mut();
     h.members[0].weight = 25;
     let mut changes = vec![];
@@ -881,7 +881,7 @@ fn checkpoint_handles_large_history_without_changing_execution_eligibility() {
     assert!(sudo(deps.as_mut(), env.clone(), update(1))
         .unwrap_err()
         .to_string()
-        .contains("proposal count exceeds the scan window"));
+        .contains("scan window exceeded"));
     let checkpoint =
         |deps: DepsMut| sudo(deps, env.clone(), SudoMsg::CheckpointProposalHistory {}).unwrap();
     let first = checkpoint(deps.as_mut());
@@ -1009,7 +1009,7 @@ fn adoption_requires_the_reviewed_group_hooks() {
     assert!(migrate(deps.as_mut(), env.clone(), payload.clone())
         .unwrap_err()
         .to_string()
-        .contains("group hooks differ from the reviewed list"));
+        .contains("group hooks differ from review"));
     let MigrateMsg::AdoptPhoenix4856 {
         expected_group_hooks,
         ..
@@ -1050,7 +1050,7 @@ fn ordinary_proposal_cannot_change_proposal_module_hooks_or_pre_propose() {
         assert!(finish_guard(deps.as_mut(), &env)
             .unwrap_err()
             .to_string()
-            .contains("changing proposal module hooks or pre-propose requires governance"));
+            .contains("module hooks and pre-propose are reserved"));
     }
 
     // Hooks and a pre-propose module that governance installed stay in place.
@@ -1071,7 +1071,7 @@ fn ordinary_proposal_cannot_change_group_hooks() {
     assert!(finish_guard(deps.as_mut(), &env)
         .unwrap_err()
         .to_string()
-        .contains("changing group hooks requires governance"));
+        .contains("group hooks are reserved"));
     host.borrow_mut().hooks.clear();
     assert_eq!(finish_guard(deps.as_mut(), &env).unwrap(), Response::new());
 }
@@ -1126,7 +1126,7 @@ fn new_module_callbacks_get_the_same_check_as_proposal_messages() {
     hook(deps.as_mut(), &env, &fixture_msg("add module")).unwrap();
     assert!(module_callback(deps.as_mut(), &env, vec![takeover])
         .unwrap_err()
-        .contains("companion contract administration requires governance"));
+        .contains("companion administration is reserved"));
     let harmless = fixture_msg("callback");
     let response = module_callback(deps.as_mut(), &env, harmless.clone()).unwrap();
     assert_eq!(response.messages[0].msg, harmless[0]);
@@ -1318,7 +1318,7 @@ fn execution_fails_while_too_many_staged_proposals_carry_its_messages() {
     assert!(hook(deps.as_mut(), &env, &shared)
         .unwrap_err()
         .to_string()
-        .contains("too many staged proposals carry these messages"));
+        .contains("batch staged by too many proposals"));
     assert!(hook(deps.as_mut(), &env, &fixture_msg("later")).is_ok());
 
     // One settles, and the pruning walk retires its row when it reaches it.
@@ -1438,7 +1438,7 @@ fn adoption_requires_the_reviewed_proposal_module_hooks() {
         assert!(migrate(deps.as_mut(), env.clone(), payload.clone())
             .unwrap_err()
             .to_string()
-            .contains(&format!("{name} hooks differ from the reviewed list")));
+            .contains(&format!("{name} hooks differ from review")));
         let MigrateMsg::AdoptPhoenix4856 {
             expected_proposal_hooks,
             expected_vote_hooks,
@@ -1489,7 +1489,7 @@ fn opening_proposals_cannot_stop_adoption() {
     assert!(migrate(deps.as_mut(), env, payload)
         .unwrap_err()
         .to_string()
-        .contains("reviewed proposal count exceeds the scan window"));
+        .contains("reviewed count exceeds scan window"));
 }
 
 #[cfg(not(feature = "phoenix-rotation"))]
@@ -1531,7 +1531,7 @@ fn governance_build_classifies_the_rest_by_checkpoint() {
     assert!(hook(deps.as_mut(), &env, &fixture_msg("later"))
         .unwrap_err()
         .to_string()
-        .contains("checkpoint proposal history first"));
+        .contains("checkpoint history"));
     let mut calls = 0;
     while cursor(&deps) < count {
         checkpoint(deps.as_mut(), &env);
@@ -1562,7 +1562,7 @@ fn ordinary_proposals_cannot_shorten_voting_periods_under_a_veto() {
         finish_guard(deps, &env)
             .unwrap_err()
             .to_string()
-            .contains("proposal voting periods changed under a veto")
+            .contains("voting periods changed under a veto")
     };
 
     host.borrow_mut().config.max_voting_period = Duration::Time(1);
@@ -1581,7 +1581,7 @@ fn ordinary_proposals_cannot_shorten_voting_periods_under_a_veto() {
         proposal.expiration = expiration;
         proposal.min_voting_period = min_voting_period;
     };
-    let expected = format!("proposal {id} saved different voting periods");
+    let expected = format!("proposal {id} voting periods differ");
     let short = Duration::Time(1).after(&env.block);
     let full = max.after(&env.block);
     let floor = min.map(|min| min.after(&env.block));

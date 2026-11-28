@@ -84,7 +84,7 @@ pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractE
             }
             require(
                 current.as_deref() == Some(CORE),
-                "current host admin must use a native admin message",
+                "host admin must use a native message",
             )?;
             Ok(response.add_message(WasmMsg::UpdateAdmin {
                 contract_addr: CORE.to_owned(),
@@ -209,7 +209,7 @@ fn replace_member(
             && roster
                 .iter()
                 .any(|m| m.addr == outgoing && m.weight == expected_weight),
-        "outgoing seat or expected weight changed",
+        "outgoing seat or weight changed",
     )?;
     let seat = governance::SEAT.may_load(deps.storage)?;
     let roster = governance::reviewed_roster(deps.as_ref(), &roster)?;

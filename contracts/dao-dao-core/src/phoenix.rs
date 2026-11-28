@@ -291,7 +291,7 @@ fn check_binding(deps: Deps, env: &Env) -> StdResult<()> {
         dao.as_str() == CORE
             && group.as_str() == GROUP
             && deps.querier.query_wasm_contract_info(GROUP)?.code_id == 2628,
-        "unexpected voting DAO, membership group or code",
+        "unexpected voting binding",
     )?;
     let admin: AdminResponse = deps
         .querier
@@ -335,10 +335,7 @@ fn check_reviewed_hooks(
         .map(|hook| deps.api.addr_validate(hook).map(Addr::into_string))
         .collect::<StdResult<Vec<_>>>()?;
     reviewed.sort_unstable();
-    require(
-        live == reviewed,
-        format!("{name} hooks differ from the reviewed list"),
-    )
+    require(live == reviewed, format!("{name} hooks differ from review"))
 }
 
 fn check_proposal_module(deps: Deps) -> StdResult<()> {
@@ -355,14 +352,14 @@ fn check_proposal_module(deps: Deps) -> StdResult<()> {
             if key.as_str() == PROPOSAL && module.address == *key && module.prefix == "A")
             && ACTIVE_PROPOSAL_MODULE_COUNT.load(deps.storage)? == 1
             && deps.querier.query_wasm_contract_info(PROPOSAL)?.code_id == 2642,
-        "unexpected active proposal modules or code",
+        "unexpected proposal modules",
     )
 }
 
 fn check_roster(deps: Deps, height: u64, members: &[String], outgoing: &str) -> StdResult<()> {
     require(
         matches!(members.len(), 4 | 5),
-        "expected four or five reviewed members before removal",
+        "expected four or five reviewed members",
     )?;
     let mut expected = members
         .iter()
@@ -375,7 +372,7 @@ fn check_roster(deps: Deps, height: u64, members: &[String], outgoing: &str) -> 
     )?;
     require(
         expected.iter().any(|member| member == outgoing),
-        "outgoing address absent from reviewed roster",
+        "outgoing not in reviewed roster",
     )?;
     let actual: MemberListResponse = deps.querier.query_wasm_smart(
         GROUP,
@@ -621,10 +618,7 @@ fn plan_boundary_within(
     leave_excess: bool,
 ) -> StdResult<PlannedBoundary> {
     let count = proposal_count(deps)?;
-    require(
-        count >= reviewed,
-        "proposal count is below the reviewed count",
-    )?;
+    require(count >= reviewed, "proposal count below review")?;
     #[cfg(feature = "phoenix-rotation")]
     let through = PENDING_HISTORY
         .may_load(deps.storage)?
@@ -634,22 +628,13 @@ fn plan_boundary_within(
     require(count >= through, "proposal count moved backwards")?;
     let end = count.min(through.saturating_add(MAX_PROPOSALS_TO_CHECK));
     if leave_excess {
-        require(
-            reviewed <= end,
-            "reviewed proposal count exceeds the scan window",
-        )?;
+        require(reviewed <= end, "reviewed count exceeds scan window")?;
     } else {
-        require(
-            end == count,
-            "proposal count exceeds the scan window; checkpoint proposal history first",
-        )?;
+        require(end == count, "scan window exceeded; checkpoint history")?;
     }
     let mut gated = Vec::new();
     let mut gate = |id| -> StdResult<()> {
-        require(
-            id > reviewed,
-            format!("resolve legacy proposal {id} before changing membership"),
-        )?;
+        require(id > reviewed, format!("resolve legacy proposal {id} first"))?;
         gated.push((id, gate_key(deps, id)?));
         Ok(())
     };
@@ -668,7 +653,7 @@ fn plan_boundary_within(
         {
             require(
                 offset < PROPOSALS_PER_QUERY as usize,
-                "checkpoint proposal history to clear settled reviewed entries",
+                "checkpoint history to clear settled entries",
             )?;
             let (id, key) = entry?;
             if !is_resolved(&load_proposal(deps, id)?.status) {
@@ -774,10 +759,7 @@ fn stays_gated(deps: Deps, id: u64, status: &Status, hook: &[SubMsg]) -> StdResu
         Status::Executed => {
             let msgs = load_messages(deps, id)?;
             let running = msgs.iter().eq(hook.iter().map(|m| &m.msg));
-            require(
-                !running,
-                format!("proposal {id} predates the current membership and cannot execute"),
-            )?;
+            require(!running, format!("proposal {id} predates the membership"))?;
             Ok(false)
         }
         _ => Ok(true),
@@ -805,7 +787,7 @@ pub(crate) fn gate_execution(
     )?;
     require(
         env.block.height > boundary.height,
-        "proposal execution blocked at the membership boundary height",
+        "execution blocked at the boundary height",
     )?;
     // Proposals created at the boundary height after the boundary was set are
     // only visible later. The common case is one query that finds none.
@@ -833,8 +815,7 @@ pub(crate) fn gate_execution(
             #[cfg(feature = "phoenix-rotation")]
             require(
                 cursor - boundary.proposal_count < MAX_PROPOSALS_TO_CHECK,
-                "too many proposals created at the boundary height; \
-                 checkpoint proposal history first",
+                "boundary tail too long; checkpoint history",
             )?;
             cursor = record.id;
             if stays_gated(
@@ -877,7 +858,7 @@ pub(crate) fn gate_execution(
         .collect::<StdResult<Vec<_>>>()?;
     require(
         candidates.len() <= MAX_PAYLOAD_ROWS_READ,
-        "too many blocked proposals carry these messages",
+        "batch blocked by too many proposals",
     )?;
     let mut blocking = 0;
     for id in candidates {
@@ -890,7 +871,7 @@ pub(crate) fn gate_execution(
     }
     require(
         blocking <= MAX_GATED_PER_PAYLOAD,
-        "too many blocked proposals carry these messages",
+        "batch blocked by too many proposals",
     )?;
     #[cfg(feature = "phoenix-rotation")]
     if PENDING_HISTORY.may_load(deps.storage)?.is_some() {
@@ -910,7 +891,7 @@ pub(crate) fn gate_execution(
             .collect::<StdResult<Vec<_>>>()?;
         require(
             staged.len() <= MAX_GATED_PER_PAYLOAD,
-            "too many staged proposals carry these messages",
+            "batch staged by too many proposals",
         )?;
         for id in staged {
             if is_resolved(&load_proposal(deps.as_ref(), id)?.status) {
@@ -958,7 +939,7 @@ fn guard_pinned_config(deps: DepsMut, mut response: Response) -> StdResult<Respo
     if let Some(batch) = GUARDED_BATCH.may_load(deps.storage)? {
         require(
             members == batch.members,
-            "nested proposal execution blocked after membership changed",
+            "nested execution after membership change",
         )?;
         return Ok(response);
     }
@@ -1024,13 +1005,13 @@ pub(crate) fn guard_reply(deps: DepsMut, env: &Env, id: u64) -> StdResult<Option
     if let Some((max, min)) = batch.veto_periods {
         require(
             cfg.max_voting_period == max && cfg.min_voting_period == min,
-            "proposal voting periods changed under a veto",
+            "voting periods changed under a veto",
         )?;
     }
     // A hook runs inside every membership update and can make it fail.
     require(
         group_hooks(deps.as_ref())? == batch.hooks,
-        "changing group hooks requires governance",
+        "group hooks are reserved",
     )?;
     // A proposal or vote hook runs inside every status change or vote, and
     // the pre-propose module decides who can open a proposal.
@@ -1038,17 +1019,17 @@ pub(crate) fn guard_reply(deps: DepsMut, env: &Env, id: u64) -> StdResult<Option
         module_hooks(deps.as_ref(), &ProposalQuery::ProposalHooks {})? == batch.proposal_hooks
             && module_hooks(deps.as_ref(), &ProposalQuery::VoteHooks {})? == batch.vote_hooks
             && creation_policy(deps.as_ref())? == batch.creation_policy,
-        "changing proposal module hooks or pre-propose requires governance",
+        "module hooks and pre-propose are reserved",
     )?;
     let members = governance::check_current_roster(deps.as_ref())?;
     require(
         governance::has_seat(deps.storage, &members)? == batch.seated_voting_period.is_some(),
-        "changing governance seat membership requires governance",
+        "seat membership is reserved",
     )?;
     if let Some(period) = batch.seated_voting_period {
         require(
             !cfg.allow_revoting && cfg.max_voting_period == period,
-            "proposal voting settings changed with a governance seat",
+            "voting settings changed under a seat",
         )?;
     }
     require(
@@ -1061,28 +1042,25 @@ pub(crate) fn guard_reply(deps: DepsMut, env: &Env, id: u64) -> StdResult<Option
         count
             .checked_sub(batch.proposal_count)
             .is_some_and(|n| n <= MAX_PROPOSALS_TO_CHECK),
-        "too many proposals created during execution",
+        "too many proposals created in batch",
     )?;
     visit_proposals(deps.as_ref(), batch.proposal_count, count, |record| {
         require(
             record.proposal.threshold == cfg.threshold && record.proposal.veto == batch.veto,
-            format!(
-                "proposal {} saved different threshold or veto rules",
-                record.id
-            ),
+            format!("proposal {} threshold or veto differs", record.id),
         )?;
         if let Some(period) = batch.seated_voting_period {
             require(
                 !record.proposal.allow_revoting
                     && record.proposal.expiration == period.after(&env.block),
-                format!("proposal {} saved different voting settings", record.id),
+                format!("proposal {} voting settings differ", record.id),
             )?;
         }
         if let Some((max, min)) = batch.veto_periods {
             require(
                 record.proposal.expiration == max.after(&env.block)
                     && record.proposal.min_voting_period == min.map(|min| min.after(&env.block)),
-                format!("proposal {} saved different voting periods", record.id),
+                format!("proposal {} voting periods differ", record.id),
             )?;
         }
         Ok(())
@@ -1120,7 +1098,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         old.contract == contract::CONTRACT_NAME
             && old.version == "2.4.0"
             && BOUNDARY.may_load(deps.storage)?.is_none(),
-        "expected unmigrated upstream dao-dao-core 2.4.0",
+        "expected unmigrated dao-dao-core 2.4.0",
     )?;
     let info = deps.querier.query_wasm_contract_info(CORE)?;
     // Wasmd calls the entry point before persisting the new code ID.
@@ -1129,7 +1107,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
             && info.admin.as_deref() == Some(CORE)
             && ADMIN.load(deps.storage)?.as_str() == CORE
             && NOMINATED_ADMIN.may_load(deps.storage)?.is_none(),
-        "unexpected predecessor code, core admin or nomination",
+        "unexpected predecessor or admin",
     )?;
     let code = deps.querier.query_wasm_code_info(OLD_CODE_ID)?;
     require(
@@ -1167,7 +1145,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
     expected_group_hooks.sort_unstable();
     require(
         group_hooks(deps.as_ref())? == expected_group_hooks,
-        "group hooks differ from the reviewed list",
+        "group hooks differ from review",
     )?;
     let outgoing = deps.api.addr_validate(&outgoing)?.into_string();
     check_roster(
@@ -1184,7 +1162,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         .query_wasm_smart(PROPOSAL, &ProposalQuery::ProposalCreationPolicy {})?;
     require(
         cfg.dao == CORE && cfg == expected_proposal_config && policy == expected_creation_policy,
-        "proposal config or creation policy changed",
+        "proposal config or policy changed",
     )?;
     // Verify the voting module sees the same total power at proposal snapshot height.
     let voting: voting::TotalPowerAtHeightResponse = deps.querier.query_wasm_smart(
@@ -1209,7 +1187,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         require(
             cfg!(feature = "phoenix-rotation")
                 || (opts.seat.is_none() && !opts.seat_veto_only && !opts.allow_send_as_dao),
-            "standing governance controls are not enabled in this build",
+            "governance controls not in this build",
         )?;
         transfer_admin = opts.migration_admin == MigrationAdmin::GovernanceOnly;
         allow_send = opts.allow_send_as_dao;
@@ -1221,7 +1199,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
                     .as_ref()
                     .zip(opts.veto.as_ref())
                     .is_some_and(|(seat, veto)| seat.address == veto.vetoer),
-            "a veto-only seat must be the configured vetoer",
+            "veto-only seat must be the vetoer",
         )?;
         if let Some(veto) = opts.veto {
             require(
@@ -1234,7 +1212,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
                         veto.timelock_duration,
                         Duration::Height(value) | Duration::Time(value) if value > 0
                     ),
-                "governance veto must cover open and post-passage proposals",
+                "veto must cover open and timelocked proposals",
             )?;
             cfg.veto = Some(veto);
         }

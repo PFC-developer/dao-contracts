@@ -18,16 +18,13 @@ fn companion(address: &str) -> bool {
 }
 
 fn change_admin_or_code(address: &str) -> StdResult<()> {
-    require(
-        !companion(address),
-        "companion contract administration requires governance",
-    )
+    require(!companion(address), "companion administration is reserved")
 }
 
 fn grant_wasm_authority(address: &str) -> StdResult<()> {
     require(
         !companion(address) && !address.eq_ignore_ascii_case(CORE),
-        "delegating protected contract authority requires governance",
+        "protected authority grant is reserved",
     )
 }
 
@@ -64,13 +61,13 @@ fn check_contract_execute(address: &str, msg: &[u8]) -> StdResult<()> {
                 from_json::<GroupExecute>(msg)?,
                 GroupExecute::UpdateMembers { .. }
             ),
-            "changing group administration or hooks requires governance",
+            "group admin and hooks are reserved",
         )?;
     }
     if address.eq_ignore_ascii_case(PROPOSAL) {
         require(
             from_json::<ProposalModuleAdmin>(msg).is_err(),
-            "changing proposal module hooks or pre-propose requires governance",
+            "module hooks and pre-propose are reserved",
         )?;
         // A proposal can otherwise hand the module's DAO role to an
         // intermediary, have it perform one of the reserved admin calls, and
@@ -83,7 +80,7 @@ fn check_contract_execute(address: &str, msg: &[u8]) -> StdResult<()> {
                     from_json::<ProposalModuleDao>(msg),
                     Ok(ProposalModuleDao::UpdateConfig { dao }) if dao.eq_ignore_ascii_case(CORE)
                 ),
-                "the proposal module's DAO must remain the core",
+                "module DAO must stay the core",
             )?;
         }
     }
@@ -107,7 +104,7 @@ fn check_grant(value: Binary) -> StdResult<()> {
                     | MsgUpdateAdmin::TYPE_URL
                     | MsgClearAdmin::TYPE_URL
             ),
-            "delegating unrestricted contract authority requires governance",
+            "unrestricted authority grant is reserved",
         ),
         ContractExecutionAuthorization::TYPE_URL => {
             for grant in ContractExecutionAuthorization::try_from(value)?.grants {
@@ -140,10 +137,7 @@ fn check_native(type_url: &str, value: Binary, wrapped: bool) -> StdResult<()> {
         }
         MsgGrant::TYPE_URL => check_grant(value),
         MsgExec::TYPE_URL => {
-            require(
-                !wrapped,
-                "nested authorization execution requires governance",
-            )?;
+            require(!wrapped, "nested authz exec is reserved")?;
             for msg in MsgExec::try_from(value)?.msgs {
                 check_native(&msg.type_url, Binary::from(msg.value), true)?;
             }

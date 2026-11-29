@@ -34,6 +34,8 @@ pub enum MigrationAdmin {
 #[cw_serde]
 pub struct GovernanceSeat {
     pub address: String,
+    /// Observed code ID, retained for compatibility with existing seat records.
+    #[serde(default)]
     pub code_id: u64,
 }
 
@@ -85,9 +87,8 @@ pub(super) fn check_seat(deps: Deps, seat: &GovernanceSeat) -> StdResult<u64> {
     )?;
     let info = deps.querier.query_wasm_contract_info(&address)?;
     require(
-        info.code_id == seat.code_id
-            && (info.admin.is_none() || info.admin.as_deref() == Some(GOV)),
-        "unexpected seat code or admin",
+        info.admin.is_none() || info.admin.as_deref() == Some(GOV),
+        "unexpected seat admin",
     )?;
     let cfg: SeatConfig = deps
         .querier
@@ -103,11 +104,12 @@ pub(super) fn check_seat(deps: Deps, seat: &GovernanceSeat) -> StdResult<u64> {
     Ok(cfg.response_blocks)
 }
 
+pub(super) fn is_phoenix(env: &Env) -> bool {
+    env.block.chain_id == "phoenix-1" && env.contract.address.as_str() == CORE
+}
+
 pub(super) fn check_context(env: &Env) -> StdResult<()> {
-    require(
-        env.block.chain_id == "phoenix-1" && env.contract.address.as_str() == CORE,
-        "unexpected chain or core",
-    )
+    require(is_phoenix(env), "unexpected chain or core")
 }
 
 pub(super) fn set_send_enabled(
@@ -164,7 +166,10 @@ pub(super) fn set_seat(deps: DepsMut, seat: Option<GovernanceSeat>) -> StdResult
     };
     let seat = GovernanceSeat {
         address: deps.api.addr_validate(&seat.address)?.into_string(),
-        code_id: seat.code_id,
+        code_id: deps
+            .querier
+            .query_wasm_contract_info(&seat.address)?
+            .code_id,
     };
     let response_blocks = check_seat(deps.as_ref(), &seat)?;
     let seated = is_group_member(deps.as_ref(), &seat.address)?;

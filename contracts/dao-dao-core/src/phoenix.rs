@@ -2,8 +2,8 @@ use cosmwasm_schema::cw_serde;
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
-    to_json_binary, to_json_vec, Addr, CosmosMsg, Deps, DepsMut, Empty, Env, HexBinary, Order,
-    Response, StdError, StdResult, Storage, SubMsg, Uint128, WasmMsg,
+    to_json_binary, to_json_vec, Addr, CosmosMsg, Deps, DepsMut, Empty, Env, Order, Response,
+    StdError, StdResult, Storage, SubMsg, Uint128, WasmMsg,
 };
 use cw2::get_contract_version;
 use cw4::{
@@ -43,8 +43,6 @@ const GOV: &str = "terra10d07y265gmmuvt4z0w9aw880jnsr700juxf95n";
 const PROPOSAL: &str = "terra1660g9mle5kfsq8c0p4k4hgr9ujdyr3m48c22cawy0akr98rmwksqehqnup";
 const VOTING: &str = "terra15ghc7m0nqc6xmwwtwhdgrkhyr798sw9ueywthgdpgfx3eqfqcgys0nnh4d";
 const GROUP: &str = "terra1pq9f4a8cn4cdvvm9j7v0mu8n5elf44tgtre8mzrfz3j4x6yyl2yq4hnkuk";
-const OLD_CODE_ID: u64 = 2635;
-const OLD_CHECKSUM: &str = "cf70918a88a9e0654e6b439b8927e8d7897bf113f25909973910682af227e287";
 const SEAT_WEIGHT: u64 = 25;
 const YES_WEIGHT: Uint128 = Uint128::new(3 * SEAT_WEIGHT as u128);
 const MAX_PROPOSALS_TO_CHECK: u64 = 512;
@@ -86,16 +84,19 @@ const GUARDED_BATCH: Item<GuardedBatch> = Item::new("phoenix_guarded_batch_v1");
 
 /// This contract is built in two forms: the default build, and the build with
 /// the `phoenix-rotation` feature, which adds the host-authorized governance
-/// controls. They are alternative adoption targets. Each accepts only the
-/// unmigrated upstream 2.4.0 core as its predecessor, so a core adopted with
-/// the default build cannot migrate to the governance build. Adding the
-/// controls later needs a new, separately reviewed build.
+/// controls. The Phoenix address uses a one-time adoption; other DAO
+/// instances accept the upstream migration messages.
 ///
 /// The migration must be the adoption proposal's last message. The outgoing
 /// code dispatches anything placed after it, under none of this contract's
 /// checks.
 #[cw_serde]
 pub enum MigrateMsg {
+    FromCompatible {},
+    FromV1 {
+        dao_uri: Option<String>,
+        params: Option<dao_interface::migrate_msg::MigrateParams>,
+    },
     AdoptPhoenix4856 {
         /// Complete, reviewed current roster. Every address must be a distinct 25-weight seat.
         expected_members: Vec<String>,
@@ -277,9 +278,8 @@ fn require(condition: bool, message: impl Into<String>) -> StdResult<()> {
 fn check_binding(deps: Deps, env: &Env) -> StdResult<()> {
     governance::check_context(env)?;
     require(
-        VOTING_MODULE.load(deps.storage)?.as_str() == VOTING
-            && deps.querier.query_wasm_contract_info(VOTING)?.code_id == 2643,
-        "unexpected voting module or code",
+        VOTING_MODULE.load(deps.storage)?.as_str() == VOTING,
+        "unexpected voting module",
     )?;
     let dao: Addr = deps
         .querier
@@ -288,9 +288,7 @@ fn check_binding(deps: Deps, env: &Env) -> StdResult<()> {
         .querier
         .query_wasm_smart(VOTING, &VotingQuery::GroupContract {})?;
     require(
-        dao.as_str() == CORE
-            && group.as_str() == GROUP
-            && deps.querier.query_wasm_contract_info(GROUP)?.code_id == 2628,
+        dao.as_str() == CORE && group.as_str() == GROUP,
         "unexpected voting binding",
     )?;
     let admin: AdminResponse = deps
@@ -350,8 +348,7 @@ fn check_proposal_module(deps: Deps) -> StdResult<()> {
     require(
         matches!(enabled.as_slice(), [(key, module)]
             if key.as_str() == PROPOSAL && module.address == *key && module.prefix == "A")
-            && ACTIVE_PROPOSAL_MODULE_COUNT.load(deps.storage)? == 1
-            && deps.querier.query_wasm_contract_info(PROPOSAL)?.code_id == 2642,
+            && ACTIVE_PROPOSAL_MODULE_COUNT.load(deps.storage)? == 1,
         "unexpected proposal modules",
     )
 }
@@ -1088,33 +1085,20 @@ pub(crate) fn guard_reply(_deps: DepsMut, _env: &Env, _id: u64) -> StdResult<Opt
     Ok(None)
 }
 
-/// Adopts the unmigrated upstream 2.4.0 core, once. The default and governance
-/// builds do not accept each other as a predecessor; see [`MigrateMsg`].
+/// Dispatch using the host-provided contract address. A normal migration
+/// cannot skip Phoenix adoption, and adoption cannot run on another DAO.
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, ContractError> {
-    check_binding(deps.as_ref(), &env)?;
-    let old = get_contract_version(deps.storage)?;
-    require(
-        old.contract == contract::CONTRACT_NAME
-            && old.version == "2.4.0"
-            && BOUNDARY.may_load(deps.storage)?.is_none(),
-        "expected unmigrated dao-dao-core 2.4.0",
-    )?;
-    let info = deps.querier.query_wasm_contract_info(CORE)?;
-    // Wasmd calls the entry point before persisting the new code ID.
-    require(
-        info.code_id == OLD_CODE_ID
-            && info.admin.as_deref() == Some(CORE)
-            && ADMIN.load(deps.storage)?.as_str() == CORE
-            && NOMINATED_ADMIN.may_load(deps.storage)?.is_none(),
-        "unexpected predecessor or admin",
-    )?;
-    let code = deps.querier.query_wasm_code_info(OLD_CODE_ID)?;
-    require(
-        code.checksum == HexBinary::from_hex(OLD_CHECKSUM)?,
-        "unexpected predecessor checksum",
-    )?;
-    check_proposal_module(deps.as_ref())?;
+    if !governance::is_phoenix(&env) {
+        let upstream = match msg {
+            MigrateMsg::FromCompatible {} => UpstreamMigrate::FromCompatible {},
+            MigrateMsg::FromV1 { dao_uri, params } => UpstreamMigrate::FromV1 { dao_uri, params },
+            MigrateMsg::AdoptPhoenix4856 { .. } => {
+                return Err(StdError::generic_err("unexpected chain or core").into())
+            }
+        };
+        return contract::migrate(deps, env, upstream);
+    }
     let MigrateMsg::AdoptPhoenix4856 {
         expected_members,
         outgoing,
@@ -1125,7 +1109,27 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         expected_proposal_hooks,
         expected_vote_hooks,
         governance,
-    } = msg;
+    } = msg
+    else {
+        return Err(StdError::generic_err("Phoenix requires adopt_phoenix4856").into());
+    };
+    require(
+        BOUNDARY.may_load(deps.storage)?.is_none(),
+        "Phoenix already adopted",
+    )?;
+    require(
+        get_contract_version(deps.storage)?.contract == contract::CONTRACT_NAME,
+        "unexpected core contract",
+    )?;
+    check_binding(deps.as_ref(), &env)?;
+    let info = deps.querier.query_wasm_contract_info(CORE)?;
+    require(
+        info.admin.as_deref() == Some(CORE)
+            && ADMIN.load(deps.storage)?.as_str() == CORE
+            && NOMINATED_ADMIN.may_load(deps.storage)?.is_none(),
+        "unexpected core admin",
+    )?;
+    check_proposal_module(deps.as_ref())?;
     check_reviewed_hooks(
         deps.as_ref(),
         &expected_proposal_hooks,
@@ -1216,7 +1220,11 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
             )?;
             cfg.veto = Some(veto);
         }
-        if let Some(approved) = opts.seat {
+        if let Some(mut approved) = opts.seat {
+            approved.code_id = deps
+                .querier
+                .query_wasm_contract_info(&approved.address)?
+                .code_id;
             // A veto-only seat is recorded but holds no ballot. A later
             // membership action can seat it.
             if opts.seat_veto_only {

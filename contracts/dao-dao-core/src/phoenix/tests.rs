@@ -3,8 +3,8 @@ use std::{cell::RefCell, rc::Rc};
 use cosmwasm_std::{
     from_json,
     testing::{mock_dependencies, mock_env, MockApi, MockQuerier, MockStorage},
-    Binary, CodeInfoResponse, ContractInfoResponse, ContractResult, CosmosMsg, Decimal, OwnedDeps,
-    SystemResult, WasmQuery,
+    Binary, ContractInfoResponse, ContractResult, CosmosMsg, Decimal, OwnedDeps, SystemResult,
+    WasmQuery,
 };
 use cw2::set_contract_version;
 use cw4::Member;
@@ -23,7 +23,6 @@ struct Host {
     core_admin: String,
     group_admin: String,
     module_code: u64,
-    checksum: HexBinary,
     block_start_weight: Option<u64>,
     config: ProposalConfig,
     proposals: Vec<ProposalRecord>,
@@ -151,11 +150,10 @@ fn fixture(
             .into_iter()
             .map(|addr| Member { addr, weight: 25 })
             .collect(),
-        old_code: OLD_CODE_ID,
+        old_code: 2635,
         core_admin: CORE.to_owned(),
         group_admin: CORE.to_owned(),
         module_code: 2642,
-        checksum: HexBinary::from_hex(OLD_CHECKSUM).unwrap(),
         block_start_weight: None,
         config,
         proposals: vec![ProposalRecord {
@@ -186,12 +184,6 @@ fn fixture(
                     _ => panic!("unknown contract"),
                 };
                 info.admin = Some(h.core_admin.clone());
-                to_json_binary(&info)
-            }
-            WasmQuery::CodeInfo { code_id } => {
-                let mut info = CodeInfoResponse::default();
-                info.code_id = *code_id;
-                info.checksum = h.checksum.clone();
                 to_json_binary(&info)
             }
             WasmQuery::Smart { contract_addr, msg } => match contract_addr.as_str() {
@@ -354,20 +346,17 @@ fn both_removals_set_absolute_three_and_preserve_unrelated_config() {
 }
 
 #[test]
-fn rejects_wrong_wasm_identity_admin_version_and_bindings() {
-    for fail in 0..8 {
+fn rejects_changed_identity_admin_and_bindings() {
+    for fail in 0..6 {
         let (mut deps, mut env, host, payload) = fixture(4);
         {
             let mut host = host.borrow_mut();
             match fail {
-                0 => host.old_code = 999,
-                1 => host.checksum = HexBinary::default(),
-                2 => host.core_admin = GOV.to_owned(),
-                3 => host.group_admin = GOV.to_owned(),
-                4 => host.module_code = 999,
-                5 => env.block.chain_id = "fixture-only".to_owned(),
-                6 => set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.4.1")
-                    .unwrap(),
+                0 => host.core_admin = GOV.to_owned(),
+                1 => host.group_admin = GOV.to_owned(),
+                2 => env.contract.address = Addr::unchecked("another-dao"),
+                3 => env.block.chain_id = "another-chain".to_owned(),
+                4 => set_contract_version(&mut deps.storage, "another-contract", "2.7.0").unwrap(),
                 _ => NOMINATED_ADMIN
                     .save(&mut deps.storage, &Addr::unchecked("pending"))
                     .unwrap(),
@@ -381,6 +370,42 @@ fn rejects_wrong_wasm_identity_admin_version_and_bindings() {
 }
 
 #[test]
+fn revised_core_and_module_codes_do_not_invalidate_adoption() {
+    let (mut deps, env, host, adoption) = fixture(4);
+    set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.0").unwrap();
+    host.borrow_mut().old_code = 3594;
+    host.borrow_mut().module_code = 7777;
+    assert!(migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).is_err());
+    assert!(!migrate(deps.as_mut(), env.clone(), adoption.clone())
+        .unwrap()
+        .messages
+        .is_empty());
+    assert!(migrate(deps.as_mut(), env, adoption).is_err());
+}
+
+#[test]
+fn ordinary_v2_migration_preserves_state_and_sends_no_phoenix_actions() {
+    for version in ["2.4.0", "2.7.0"] {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "phoenix-1".to_owned();
+        set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, version).unwrap();
+        ADMIN
+            .save(&mut deps.storage, &env.contract.address)
+            .unwrap();
+        let msg = from_json(br#"{"from_compatible":{}}"#).unwrap();
+        let result = migrate(deps.as_mut(), env.clone(), msg).unwrap();
+        assert!(result.messages.is_empty());
+        assert_eq!(ADMIN.load(&deps.storage).unwrap(), env.contract.address);
+        assert!(BOUNDARY.may_load(&deps.storage).unwrap().is_none());
+        assert_eq!(
+            get_contract_version(&deps.storage).unwrap().version,
+            contract::CONTRACT_VERSION
+        );
+    }
+}
+
+#[test]
 fn rejects_roster_weight_snapshot_or_config_drift() {
     for fail in 0..6 {
         let (mut deps, env, host, mut payload) = fixture(4);
@@ -388,7 +413,10 @@ fn rejects_roster_weight_snapshot_or_config_drift() {
             expected_members,
             outgoing,
             ..
-        } = &mut payload;
+        } = &mut payload
+        else {
+            panic!("expected adoption fixture")
+        };
         {
             let mut host = host.borrow_mut();
             match fail {
@@ -482,7 +510,10 @@ fn scans_all_pages_through_the_reviewed_proposal_count() {
     let MigrateMsg::AdoptPhoenix4856 {
         expected_proposal_count,
         ..
-    } = &mut payload;
+    } = &mut payload
+    else {
+        panic!("expected adoption fixture")
+    };
     *expected_proposal_count = count;
     host.borrow_mut().proposals[105].proposal.status = Status::Passed;
     let failure = migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap_err();
@@ -549,7 +580,9 @@ fn send_activation_uses_full_delay_and_can_be_cancelled() {
 #[test]
 fn migration_options_keep_admin_and_delay_send() {
     let (mut deps, mut env, _, mut payload) = fixture(4);
-    let MigrateMsg::AdoptPhoenix4856 { governance, .. } = &mut payload;
+    let MigrateMsg::AdoptPhoenix4856 { governance, .. } = &mut payload else {
+        panic!("expected adoption fixture")
+    };
     *governance = Some(GovernanceOptions {
         migration_admin: MigrationAdmin::KeepCurrentAdmin,
         allow_send_as_dao: true,

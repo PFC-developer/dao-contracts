@@ -84,16 +84,17 @@ pub enum ExecuteMsg {
 
 ## Phoenix adoption builds
 
-This crate builds in two forms. The default build adopts the deployed
-2.4.0 core. The build with the `phoenix-rotation` feature, the governance
-build, does the same and adds the host-authorized governance controls: the
-`sudo` membership actions, the governance seat and delayed send-as-DAO.
+On `phoenix-1`, the Phoenix multisig address uses the one-time
+`adopt_phoenix4856` migration. Adoption checks the current DAO/module
+bindings, membership and proposal state when the message executes. An
+intervening compatible code upgrade can keep those bindings intact. The
+governance build adds host-authorized membership actions, a governance
+seat and delayed send-as-DAO. Choose that build at adoption to enable
+these controls. Both builds reject a second adoption.
 
-The two builds are alternatives. Each one's `migrate` accepts only the
-unmigrated upstream 2.4.0 core, and runs once. A core adopted with the
-default build cannot migrate to the governance build, so choose the
-build before adoption. Adding the controls to an adopted core needs a
-new build that is reviewed separately.
+Other DAO addresses accept the upstream `from_compatible` and `from_v1`
+messages and keep their own governance configuration. A Phoenix adoption
+payload is valid only at the Phoenix address.
 
 ### Both builds
 

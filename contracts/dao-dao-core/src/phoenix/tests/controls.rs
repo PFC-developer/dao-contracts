@@ -62,7 +62,9 @@ fn options(seat: Option<GovernanceSeat>) -> GovernanceOptions {
 }
 
 fn with_options(payload: &mut MigrateMsg, options: GovernanceOptions) {
-    let MigrateMsg::AdoptPhoenix4856 { governance, .. } = payload;
+    let MigrateMsg::AdoptPhoenix4856 { governance, .. } = payload else {
+        panic!("expected adoption fixture")
+    };
     *governance = Some(options);
 }
 
@@ -135,37 +137,15 @@ fn update(host: &Rc<RefCell<Host>>, changes: Vec<MemberChange>) -> SudoMsg {
 
 #[cfg(feature = "phoenix-rotation")]
 #[test]
-fn seat_is_reapproved_after_its_code_changes() {
+fn a_seat_upgrade_preserves_its_address_binding() {
     let (mut deps, env, _, code) = adopted_with_seat(5);
-    let rotation = replace("fixture-member-1", "fixture-next");
     *code.borrow_mut() = SEAT_CODE + 1;
-    assert!(sudo(deps.as_mut(), env.clone(), rotation.clone())
-        .unwrap_err()
-        .to_string()
-        .contains("unexpected seat code or admin"));
-    // Only the live code can be approved.
     assert!(sudo(
         deps.as_mut(),
-        env.clone(),
-        SudoMsg::SetGovernanceSeat {
-            seat: Some(seat(SEAT_CODE))
-        }
+        env,
+        replace("fixture-member-1", "fixture-next")
     )
-    .is_err());
-    let response = sudo(
-        deps.as_mut(),
-        env.clone(),
-        SudoMsg::SetGovernanceSeat {
-            seat: Some(seat(SEAT_CODE + 1)),
-        },
-    )
-    .unwrap();
-    assert!(response.messages.is_empty());
-    assert_eq!(
-        governance::SEAT.load(&deps.storage).unwrap(),
-        seat(SEAT_CODE + 1)
-    );
-    assert!(sudo(deps.as_mut(), env, rotation).is_ok());
+    .is_ok());
 }
 
 #[cfg(feature = "phoenix-rotation")]
@@ -213,10 +193,22 @@ fn seat_address_changes_and_clears_only_while_unseated() {
 }
 
 #[cfg(feature = "phoenix-rotation")]
+fn give_seat_untrusted_admin(host: &Rc<RefCell<Host>>) {
+    host.borrow_mut().extra = Some(Box::new(|query| match query {
+        WasmQuery::ContractInfo { contract_addr } if contract_addr == SEAT_ADDR => {
+            let mut info = ContractInfoResponse::default();
+            info.admin = Some("other-admin".to_owned());
+            Some(to_json_binary(&info).unwrap())
+        }
+        _ => None,
+    }));
+}
+
+#[cfg(feature = "phoenix-rotation")]
 #[test]
-fn unapproved_seat_code_blocks_only_actions_that_keep_it_seated() {
-    let (mut deps, env, host, code) = adopted_with_seat(5);
-    *code.borrow_mut() = SEAT_CODE + 1;
+fn untrusted_seat_admin_blocks_only_actions_that_keep_it_seated() {
+    let (mut deps, env, host, _) = adopted_with_seat(5);
+    give_seat_untrusted_admin(&host);
     let keep = update(
         &host,
         vec![MemberChange::Remove {
@@ -226,7 +218,7 @@ fn unapproved_seat_code_blocks_only_actions_that_keep_it_seated() {
     assert!(sudo(deps.as_mut(), env.clone(), keep)
         .unwrap_err()
         .to_string()
-        .contains("unexpected seat code or admin"));
+        .contains("unexpected seat admin"));
     let remove = update(
         &host,
         vec![MemberChange::Remove {
@@ -242,8 +234,8 @@ fn unapproved_seat_code_blocks_only_actions_that_keep_it_seated() {
         }
     );
     // The same holds for the single-seat replacement action.
-    let (mut deps, env, _, code) = adopted_with_seat(5);
-    *code.borrow_mut() = SEAT_CODE + 1;
+    let (mut deps, env, host, _) = adopted_with_seat(5);
+    give_seat_untrusted_admin(&host);
     assert!(sudo(
         deps.as_mut(),
         env.clone(),
@@ -357,12 +349,11 @@ fn membership_actions_restore_threshold_and_proposal_modules() {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn membership_actions_still_fail_on_drift_the_core_cannot_restore() {
-    for fail in 0..4 {
+    for fail in 1..4 {
         let (mut deps, env, host, payload) = fixture(4);
         migrate(deps.as_mut(), env.clone(), payload).unwrap();
         settle(&host, false);
         match fail {
-            0 => host.borrow_mut().module_code = 999,
             1 => host.borrow_mut().config.dao = "fixture-other-dao".to_owned(),
             2 => host.borrow_mut().group_admin = "fixture-other-admin".to_owned(),
             _ => PROPOSAL_MODULES.remove(&mut deps.storage, Addr::unchecked(PROPOSAL)),
@@ -474,7 +465,10 @@ fn adoption_configures_voting_rules_for_a_governance_seat() {
         let MigrateMsg::AdoptPhoenix4856 {
             expected_proposal_config,
             ..
-        } = &mut payload;
+        } = &mut payload
+        else {
+            panic!("expected adoption fixture")
+        };
         *expected_proposal_config = config;
         with_options(&mut payload, options(Some(seat(SEAT_CODE))));
         let result = migrate(deps.as_mut(), env, payload);
@@ -604,7 +598,10 @@ fn governance_veto_requires_open_and_post_passage_windows() {
             let MigrateMsg::AdoptPhoenix4856 {
                 expected_proposal_config,
                 ..
-            } = &mut payload;
+            } = &mut payload
+            else {
+                panic!("expected adoption fixture")
+            };
             expected_proposal_config.max_voting_period = Duration::Height(10);
         }
         let mut opts = options(None);

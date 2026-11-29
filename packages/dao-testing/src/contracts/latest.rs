@@ -211,7 +211,7 @@ pub fn dao_dao_core_contract() -> Box<dyn Contract<Empty>> {
         dao_dao_core::contract::query,
     )
     .with_reply(dao_dao_core::contract::reply)
-    .with_migrate(dao_dao_core::contract::migrate);
+    .with_migrate(dao_dao_core::phoenix::migrate);
     Box::new(contract)
 }
 

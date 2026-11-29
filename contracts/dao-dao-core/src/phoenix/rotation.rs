@@ -55,15 +55,7 @@ pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractE
     governance::check_context(&env)?;
     let boundary = BOUNDARY.load(deps.storage)?;
     match msg {
-        SudoMsg::CheckpointProposalHistory {} => {
-            // Trust the pinned module's terminal statuses even when its core
-            // registration needs to be repaired by the next membership action.
-            require(
-                deps.querier.query_wasm_contract_info(PROPOSAL)?.code_id == 2642,
-                "unexpected proposal module code",
-            )?;
-            Ok(checkpoint_history(deps, &boundary)?)
-        }
+        SudoMsg::CheckpointProposalHistory {} => Ok(checkpoint_history(deps, &boundary)?),
         SudoMsg::SetSendAsDao { enabled } => Ok(governance::set_send_enabled(
             deps.storage,
             env.block.time,
@@ -112,7 +104,7 @@ pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractE
 
 /// Membership actions must not depend on settings the DAO can change with an
 /// ordinary proposal. Restore the ones this core controls and report them.
-/// Contract code, the group admin and the module's DAO cannot be restored
+/// The group admin and the module's DAO cannot be restored
 /// from here, so a change to any of them still fails.
 fn restore_membership_binding(
     deps: DepsMut,
@@ -125,9 +117,8 @@ fn restore_membership_binding(
     require(
         module
             .as_ref()
-            .is_some_and(|m| m.address == primary && m.prefix == "A")
-            && deps.querier.query_wasm_contract_info(PROPOSAL)?.code_id == 2642,
-        "unexpected proposal module or code",
+            .is_some_and(|m| m.address == primary && m.prefix == "A"),
+        "unexpected proposal module",
     )?;
     let mut response = Response::new();
     let modules = PROPOSAL_MODULES

@@ -34,6 +34,11 @@ rpath = false
 # all workspace members to stop working. Overflows should be errors.
 overflow-checks = true
 
+# The Phoenix governance build of the core must fit Terra's 819,200-byte
+# upload limit, which it exceeds at opt-level 3.
+[profile.release.package.dao-dao-core]
+opt-level = "z"
+
 [workspace.dependencies]
 anyhow = { version = "1.0" }
 assert_matches = "1.5"

@@ -100,6 +100,19 @@ fn fixture(
     env.block.chain_id = "phoenix-1".to_owned();
     env.contract.address = Addr::unchecked(CORE);
     set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.4.0").unwrap();
+    crate::state::CONFIG
+        .save(
+            &mut deps.storage,
+            &dao_interface::state::Config {
+                name: "fixture".to_owned(),
+                description: "fixture".to_owned(),
+                image_url: None,
+                automatically_add_cw20s: false,
+                automatically_add_cw721s: false,
+                dao_uri: None,
+            },
+        )
+        .unwrap();
     ADMIN
         .save(&mut deps.storage, &Addr::unchecked(CORE))
         .unwrap();
@@ -120,7 +133,15 @@ fn fixture(
             },
         )
         .unwrap();
-    let addresses: Vec<_> = (0..size).map(|i| format!("fixture-member-{i}")).collect();
+    assert_eq!(
+        size,
+        roster::MEMBERS.len(),
+        "the reviewed roster is fixed by this build"
+    );
+    let addresses: Vec<_> = roster::MEMBERS
+        .iter()
+        .map(|addr| (*addr).to_owned())
+        .collect();
     let config = ProposalConfig {
         threshold: Threshold::AbsolutePercentage {
             percentage: PercentageThreshold::Percent(Decimal::percent(75)),
@@ -134,8 +155,6 @@ fn fixture(
         veto: None,
     };
     let payload = MigrateMsg::AdoptPhoenix4856 {
-        expected_members: addresses.clone(),
-        outgoing: addresses[0].clone(),
         expected_proposal_config: config.clone(),
         expected_creation_policy: ProposalCreationPolicy::Anyone {},
         expected_proposal_count: 1,
@@ -298,7 +317,7 @@ fn fixture(
 
 #[test]
 fn both_removals_set_absolute_three_and_preserve_unrelated_config() {
-    for size in [4, 5] {
+    for size in [4] {
         let (mut deps, env, host, payload) = fixture(size);
         let response = migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
         assert_eq!(response.messages.len(), 3);
@@ -315,7 +334,7 @@ fn both_removals_set_absolute_three_and_preserve_unrelated_config() {
             from_json::<GroupExecute>(msg).unwrap(),
             GroupExecute::UpdateMembers {
                 add: vec![],
-                remove: vec!["fixture-member-0".to_owned()],
+                remove: vec![roster::MEMBERS[0].to_owned()],
             }
         );
         let CosmosMsg::Wasm(WasmMsg::Execute { msg, .. }) = &response.messages[1].msg else {
@@ -356,7 +375,7 @@ fn rejects_changed_identity_admin_and_bindings() {
                 1 => host.group_admin = GOV.to_owned(),
                 2 => env.contract.address = Addr::unchecked("another-dao"),
                 3 => env.block.chain_id = "another-chain".to_owned(),
-                4 => set_contract_version(&mut deps.storage, "another-contract", "2.7.0").unwrap(),
+                4 => crate::state::CONFIG.remove(&mut deps.storage),
                 _ => NOMINATED_ADMIN
                     .save(&mut deps.storage, &Addr::unchecked("pending"))
                     .unwrap(),
@@ -384,6 +403,50 @@ fn revised_core_and_module_codes_do_not_invalidate_adoption() {
 }
 
 #[test]
+fn adoption_is_decided_by_stored_configuration_not_reported_version() {
+    // Code rolled back to the predecessor after adoption: the reported
+    // version is 2.4.0 again, but the group and the proposal module still
+    // hold the adopted configuration. Adoption must not run a second time.
+    let (mut deps, env, host, payload) = fixture(4);
+    {
+        let mut h = host.borrow_mut();
+        h.members.remove(0);
+        h.config.threshold = Threshold::AbsoluteCount {
+            threshold: YES_WEIGHT,
+        };
+    }
+    set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.4.0").unwrap();
+    let error = migrate(deps.as_mut(), env, payload)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Phoenix already adopted"), "{error}");
+
+    // A roster that is neither the reviewed one nor the adopted one is refused
+    // rather than guessed at, whatever the version string says.
+    let (mut deps, env, host, payload) = fixture(4);
+    host.borrow_mut().members.push(Member {
+        addr: "fixture-unreviewed".to_owned(),
+        weight: 25,
+    });
+    let error = migrate(deps.as_mut(), env, payload)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("neither the reviewed pre-adoption state nor adopted"),
+        "{error}"
+    );
+
+    // A boundary left by a rolled-back adoption is not adopted over silently,
+    // even though the live roster is back to the reviewed one.
+    let (mut deps, env, _host, payload) = fixture(4);
+    migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
+    let error = migrate(deps.as_mut(), env, payload)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stale adoption boundary"), "{error}");
+}
+
+#[test]
 fn ordinary_v2_migration_preserves_state_and_sends_no_phoenix_actions() {
     for version in ["2.4.0", "2.7.0"] {
         let mut deps = mock_dependencies();
@@ -408,15 +471,7 @@ fn ordinary_v2_migration_preserves_state_and_sends_no_phoenix_actions() {
 #[test]
 fn rejects_roster_weight_snapshot_or_config_drift() {
     for fail in 0..6 {
-        let (mut deps, env, host, mut payload) = fixture(4);
-        let MigrateMsg::AdoptPhoenix4856 {
-            expected_members,
-            outgoing,
-            ..
-        } = &mut payload
-        else {
-            panic!("expected adoption fixture")
-        };
+        let (mut deps, env, host, payload) = fixture(4);
         {
             let mut host = host.borrow_mut();
             match fail {
@@ -426,8 +481,8 @@ fn rejects_roster_weight_snapshot_or_config_drift() {
                 1 => host.members[0].weight = 26,
                 2 => host.block_start_weight = Some(0),
                 3 => host.config.allow_revoting = true,
-                4 => expected_members[1] = expected_members[0].clone(),
-                _ => *outgoing = "fixture-unreviewed".to_owned(),
+                4 => host.members[1].addr = host.members[0].addr.clone(),
+                _ => host.members[0].addr = "fixture-unreviewed".to_owned(),
             }
         }
         assert!(migrate(deps.as_mut(), env, payload).is_err(), "case {fail}");
@@ -589,7 +644,7 @@ fn migration_options_keep_admin_and_delay_send() {
         seat: None,
         seat_veto_only: false,
         membership_changes: vec![MemberChange::Reweight {
-            address: "fixture-member-1".to_owned(),
+            address: roster::MEMBERS[1].to_owned(),
             weight: 26,
         }],
         veto: None,
@@ -603,10 +658,10 @@ fn migration_options_keep_admin_and_delay_send() {
         from_json::<GroupExecute>(msg).unwrap(),
         GroupExecute::UpdateMembers {
             add: vec![Member {
-                addr: "fixture-member-1".to_owned(),
+                addr: roster::MEMBERS[1].to_owned(),
                 weight: 26
             }],
-            remove: vec!["fixture-member-0".to_owned()],
+            remove: vec![roster::MEMBERS[0].to_owned()],
         }
     );
     let send = SudoMsg::SendAsDao {
@@ -631,7 +686,7 @@ fn membership_changes_refuse_weights_that_make_two_directors_enough() {
         deps.as_ref(),
         roster,
         vec![MemberChange::Reweight {
-            address: "fixture-member-1".to_owned(),
+            address: roster::MEMBERS[1].to_owned(),
             weight: 50
         }],
         None
@@ -644,7 +699,7 @@ fn membership_changes_refuse_weights_that_make_two_directors_enough() {
 fn sudo_rotation_updates_exactly_one_equal_weight_seat_even_while_paused() {
     let (mut deps, env, host, payload) = fixture(4);
     let rotation = SudoMsg::ReplaceBoardMember {
-        outgoing: "fixture-member-1".to_owned(),
+        outgoing: roster::MEMBERS[1].to_owned(),
         incoming: "fixture-next".to_owned(),
         expected_weight: 25,
     };
@@ -662,9 +717,9 @@ fn sudo_rotation_updates_exactly_one_equal_weight_seat_even_while_paused() {
         };
     }
     for (outgoing, incoming, expected_weight) in [
-        ("fixture-member-0", "fixture-next", 25),
-        ("fixture-member-1", "fixture-member-2", 25),
-        ("fixture-member-1", "fixture-next", 24),
+        (roster::MEMBERS[0], "fixture-next", 25),
+        (roster::MEMBERS[1], roster::MEMBERS[2], 25),
+        (roster::MEMBERS[1], "fixture-next", 24),
     ] {
         assert!(sudo(
             deps.as_mut(),
@@ -698,7 +753,7 @@ fn sudo_rotation_updates_exactly_one_equal_weight_seat_even_while_paused() {
                 addr: "fixture-next".to_owned(),
                 weight: 25
             }],
-            remove: vec!["fixture-member-1".to_owned()],
+            remove: vec![roster::MEMBERS[1].to_owned()],
         }
     );
 }

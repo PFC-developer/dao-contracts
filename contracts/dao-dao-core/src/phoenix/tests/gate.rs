@@ -475,7 +475,7 @@ fn settled(after_review: &[Status]) -> Fixture {
 fn swap_member() -> Vec<MemberChange> {
     vec![
         MemberChange::Remove {
-            address: "fixture-member-1".to_owned(),
+            address: roster::MEMBERS[1].to_owned(),
         },
         MemberChange::Add {
             address: "fixture-next".to_owned(),
@@ -495,7 +495,7 @@ fn replacement_with_an_open_proposal_succeeds_and_gates_it() {
         deps.as_mut(),
         env.clone(),
         SudoMsg::ReplaceBoardMember {
-            outgoing: "fixture-member-1".to_owned(),
+            outgoing: roster::MEMBERS[1].to_owned(),
             incoming: "fixture-next".to_owned(),
             expected_weight: 25,
         },
@@ -1242,7 +1242,7 @@ fn two_membership_actions_succeed_in_one_block() {
     sudo(
         deps.as_mut(),
         env.clone(),
-        replace("fixture-member-1", "fixture-next-1"),
+        replace(roster::MEMBERS[1], "fixture-next-1"),
     )
     .unwrap();
     {
@@ -1255,7 +1255,7 @@ fn two_membership_actions_succeed_in_one_block() {
     sudo(
         deps.as_mut(),
         env.clone(),
-        replace("fixture-member-2", "fixture-next-2"),
+        replace(roster::MEMBERS[2], "fixture-next-2"),
     )
     .unwrap();
     assert_eq!(

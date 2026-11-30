@@ -5,9 +5,10 @@ use cosmwasm_std::{
     to_json_binary, to_json_vec, Addr, CosmosMsg, Deps, DepsMut, Empty, Env, Order, Response,
     StdError, StdResult, Storage, SubMsg, Uint128, WasmMsg,
 };
+#[cfg(test)]
 use cw2::get_contract_version;
 use cw4::{
-    AdminResponse, Cw4QueryMsg, HooksResponse, MemberListResponse, MemberResponse,
+    AdminResponse, Cw4QueryMsg, HooksResponse, Member, MemberListResponse, MemberResponse,
     TotalWeightResponse,
 };
 use cw4_group::msg::ExecuteMsg as GroupExecute;
@@ -22,7 +23,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     contract,
     state::{
-        ACTIVE_PROPOSAL_MODULE_COUNT, ADMIN, NOMINATED_ADMIN, PROPOSAL_MODULES, VOTING_MODULE,
+        ACTIVE_PROPOSAL_MODULE_COUNT, ADMIN, CONFIG, NOMINATED_ADMIN, PROPOSAL_MODULES,
+        VOTING_MODULE,
     },
     ContractError,
 };
@@ -30,6 +32,7 @@ use crate::{
 mod governance;
 #[cfg(feature = "phoenix-rotation")]
 mod host;
+mod roster;
 #[cfg(feature = "phoenix-rotation")]
 mod rotation;
 pub use governance::{GovernanceOptions, GovernanceSeat, MemberChange, MigrationAdmin};
@@ -97,11 +100,13 @@ pub enum MigrateMsg {
         dao_uri: Option<String>,
         params: Option<dao_interface::migrate_msg::MigrateParams>,
     },
+    /// One-time adoption for the Phoenix core. The director roster is fixed
+    /// by this build (`roster::MEMBERS`): the message carries no addresses, so
+    /// a proposal cannot redirect the removal. Whether adoption is still
+    /// needed is read from the stored roster and the proposal threshold, not
+    /// from the reported contract version.
     AdoptPhoenix4856 {
-        /// Complete, reviewed current roster. Every address must be a distinct 25-weight seat.
-        expected_members: Vec<String>,
-        /// One exact outgoing address from the implementation record.
-        outgoing: String,
+        /// The proposal module configuration at the review snapshot.
         expected_proposal_config: ProposalConfig,
         expected_creation_policy: ProposalCreationPolicy,
         /// Proposal count at the review snapshot. Every proposal up to it must be
@@ -353,12 +358,74 @@ fn check_proposal_module(deps: Deps) -> StdResult<()> {
     )
 }
 
-fn check_roster(deps: Deps, height: u64, members: &[String], outgoing: &str) -> StdResult<()> {
-    require(
-        matches!(members.len(), 4 | 5),
-        "expected four or five reviewed members",
-    )?;
-    let mut expected = members
+/// Every member of the group, paged. Adoption and the configuration check
+/// read the live roster rather than a count, so a roster that changed during
+/// the vote cannot slip through.
+fn current_roster(deps: Deps) -> StdResult<Vec<Member>> {
+    let mut start_after: Option<String> = None;
+    let mut members = Vec::new();
+    loop {
+        let page: MemberListResponse = deps.querier.query_wasm_smart(
+            GROUP,
+            &Cw4QueryMsg::ListMembers {
+                start_after: start_after.clone(),
+                limit: Some(6),
+            },
+        )?;
+        let full = page.members.len() == 6;
+        members.extend(page.members);
+        if !full {
+            return Ok(members);
+        }
+        let next = members.last().expect("full roster page").addr.clone();
+        require(
+            start_after.as_ref() < Some(&next),
+            "membership pagination did not advance",
+        )?;
+        start_after = Some(next);
+    }
+}
+
+/// Whether the stored configuration still needs adoption.
+enum AdoptionState {
+    /// The reviewed pre-adoption roster is in place.
+    Needed,
+    /// Adoption already removed the outgoing seat and set the 75-weight threshold.
+    Applied,
+}
+
+/// Reads the configuration the DAO enforces. The reported contract version is
+/// deliberately not consulted: a rollback leaves it stale and any code can set
+/// it, while the stored roster and the proposal threshold are what governance
+/// actually uses.
+fn adoption_state(deps: Deps) -> StdResult<AdoptionState> {
+    let roster = current_roster(deps)?;
+    let outgoing = deps.api.addr_validate(roster::OUTGOING)?.into_string();
+    let mut expected = roster::MEMBERS
+        .iter()
+        .map(|addr| deps.api.addr_validate(addr).map(Addr::into_string))
+        .collect::<StdResult<Vec<_>>>()?;
+    expected.sort_unstable();
+    let mut actual: Vec<_> = roster.iter().map(|member| member.addr.clone()).collect();
+    actual.sort_unstable();
+    if actual == expected {
+        return Ok(AdoptionState::Needed);
+    }
+    let cfg: ProposalConfig = deps
+        .querier
+        .query_wasm_smart(PROPOSAL, &ProposalQuery::Config {})?;
+    let applied = roster.iter().all(|member| member.addr != outgoing)
+        && matches!(cfg.threshold, Threshold::AbsoluteCount { threshold } if threshold == YES_WEIGHT);
+    if applied {
+        return Ok(AdoptionState::Applied);
+    }
+    Err(StdError::generic_err(
+        "configuration is neither the reviewed pre-adoption state nor adopted",
+    ))
+}
+
+fn check_roster(deps: Deps, height: u64, outgoing: &str) -> StdResult<()> {
+    let mut expected = roster::MEMBERS
         .iter()
         .map(|addr| deps.api.addr_validate(addr).map(Addr::into_string))
         .collect::<StdResult<Vec<_>>>()?;
@@ -367,18 +434,12 @@ fn check_roster(deps: Deps, height: u64, members: &[String], outgoing: &str) -> 
         !expected.windows(2).any(|pair| pair[0] == pair[1]),
         "duplicate member in reviewed roster",
     )?;
+    let outgoing = deps.api.addr_validate(outgoing)?.into_string();
     require(
-        expected.iter().any(|member| member == outgoing),
+        expected.contains(&outgoing),
         "outgoing not in reviewed roster",
     )?;
-    let actual: MemberListResponse = deps.querier.query_wasm_smart(
-        GROUP,
-        &Cw4QueryMsg::ListMembers {
-            start_after: None,
-            limit: Some(6),
-        },
-    )?;
-    let mut actual = actual.members;
+    let mut actual = current_roster(deps)?;
     actual.sort_unstable_by(|a, b| a.addr.cmp(&b.addr));
     require(
         actual.len() == expected.len()
@@ -1100,8 +1161,6 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         return contract::migrate(deps, env, upstream);
     }
     let MigrateMsg::AdoptPhoenix4856 {
-        expected_members,
-        outgoing,
         expected_proposal_config,
         expected_creation_policy,
         expected_proposal_count,
@@ -1113,13 +1172,35 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
     else {
         return Err(StdError::generic_err("Phoenix requires adopt_phoenix4856").into());
     };
+    // A build whose roster was never filled in can still be uploaded; it must
+    // not be able to adopt. The placeholder addresses are valid bech32, so
+    // address validation alone would not stop them. Tests run against the
+    // placeholders; `roster::tests::roster_is_filled_in` is the gate.
+    #[cfg(not(test))]
+    require(
+        !roster::IS_PLACEHOLDER,
+        "build holds placeholder director addresses",
+    )?;
+    // The DAO core's own configuration must be present. This replaces the
+    // reported-version check: `config_v2` is the same item in the predecessor
+    // and this build, while a version string survives a rollback and can be
+    // written by any code.
+    let _config: dao_interface::state::Config = CONFIG.load(deps.storage)?;
+    // Adoption is decided from the configuration the DAO enforces: the stored
+    // roster and the proposal module's threshold. Neither a reported version
+    // nor a boundary left by an earlier adoption decides it.
+    match adoption_state(deps.as_ref())? {
+        AdoptionState::Needed => {}
+        AdoptionState::Applied => {
+            return Err(StdError::generic_err("Phoenix already adopted").into())
+        }
+    }
+    // A boundary without an adopted configuration means a previous adoption
+    // was rolled back at the code level. Its gated-proposal index is stale, so
+    // require an explicit cleanup instead of adopting over it.
     require(
         BOUNDARY.may_load(deps.storage)?.is_none(),
-        "Phoenix already adopted",
-    )?;
-    require(
-        get_contract_version(deps.storage)?.contract == contract::CONTRACT_NAME,
-        "unexpected core contract",
+        "stale adoption boundary; clear it before adopting again",
     )?;
     check_binding(deps.as_ref(), &env)?;
     let info = deps.querier.query_wasm_contract_info(CORE)?;
@@ -1151,13 +1232,8 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         group_hooks(deps.as_ref())? == expected_group_hooks,
         "group hooks differ from review",
     )?;
-    let outgoing = deps.api.addr_validate(&outgoing)?.into_string();
-    check_roster(
-        deps.as_ref(),
-        env.block.height,
-        &expected_members,
-        &outgoing,
-    )?;
+    let outgoing = deps.api.addr_validate(roster::OUTGOING)?.into_string();
+    check_roster(deps.as_ref(), env.block.height, &outgoing)?;
     let mut cfg: ProposalConfig = deps
         .querier
         .query_wasm_smart(PROPOSAL, &ProposalQuery::Config {})?;
@@ -1177,7 +1253,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
     )?;
     require(
         voting.height == env.block.height
-            && voting.power == Uint128::from(expected_members.len() as u64 * SEAT_WEIGHT),
+            && voting.power == Uint128::from(roster::MEMBERS.len() as u64 * SEAT_WEIGHT),
         "unexpected voting power",
     )?;
     let boundary = plan_adoption_boundary(deps.as_ref(), expected_proposal_count)?;
@@ -1238,10 +1314,9 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
             seat = Some(approved);
         }
     }
-    let previous = expected_members
+    let previous = roster::MEMBERS
         .iter()
-        .cloned()
-        .map(|addr| (addr, SEAT_WEIGHT))
+        .map(|addr| ((*addr).to_owned(), SEAT_WEIGHT))
         .collect();
     let membership = governance::plan_membership(deps.as_ref(), previous, changes, seat.as_ref())?;
     governance::configure_voting_seat(&mut cfg, membership.response_blocks)?;

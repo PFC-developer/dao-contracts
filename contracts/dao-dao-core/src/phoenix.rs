@@ -1144,8 +1144,33 @@ pub(crate) fn guard_reply(_deps: DepsMut, _env: &Env, _id: u64) -> StdResult<Opt
     Ok(None)
 }
 
+/// `from_compatible` on Phoenix: allowed only for a core that adoption has
+/// already run on and whose DAO still enforces the adopted configuration.
+/// Adoption's boundary is in storage (nothing removes it), and the stored
+/// roster and threshold read as adopted. That covers an upgrade to a patched
+/// Phoenix build and a return from stock code. Only the reported version
+/// changes; no Phoenix action runs. A core that was never adopted still has
+/// to go through `adopt_phoenix4856`, and one whose adopted configuration
+/// was undone is refused, because its gated-proposal index no longer matches
+/// what the DAO enforces.
+fn migrate_adopted(deps: DepsMut, env: Env) -> Result<Response, ContractError> {
+    require(
+        BOUNDARY.may_load(deps.storage)?.is_some(),
+        "Phoenix requires adopt_phoenix4856",
+    )?;
+    let _config: dao_interface::state::Config = CONFIG.load(deps.storage)?;
+    require(
+        matches!(adoption_state(deps.as_ref())?, AdoptionState::Applied),
+        "adopted configuration was undone",
+    )?;
+    Ok(contract::migrate(deps, env, UpstreamMigrate::FromCompatible {})?
+        .add_attribute("action", "migrate_adopted_phoenix"))
+}
+
 /// Dispatch using the host-provided contract address. A normal migration
 /// cannot skip Phoenix adoption, and adoption cannot run on another DAO.
+/// Once adoption has run, `from_compatible` moves the core between builds
+/// (a patched Phoenix build, or back from stock code) without adopting again.
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, ContractError> {
     if !governance::is_phoenix(&env) {
@@ -1157,6 +1182,9 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
             }
         };
         return contract::migrate(deps, env, upstream);
+    }
+    if matches!(msg, MigrateMsg::FromCompatible {}) {
+        return migrate_adopted(deps, env);
     }
     let MigrateMsg::AdoptPhoenix4856 {
         expected_proposal_config,

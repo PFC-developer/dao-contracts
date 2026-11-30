@@ -446,6 +446,73 @@ fn adoption_is_decided_by_stored_configuration_not_reported_version() {
     assert!(error.contains("stale adoption boundary"), "{error}");
 }
 
+/// The adopted state a host settles into once adoption's messages execute.
+fn settle_adoption(host: &Rc<RefCell<Host>>) {
+    let mut h = host.borrow_mut();
+    h.members.remove(0);
+    h.config.threshold = Threshold::AbsoluteCount {
+        threshold: YES_WEIGHT,
+    };
+}
+
+#[test]
+fn adopted_core_moves_between_builds_with_from_compatible() {
+    // Adopted, then moved to stock 2.7.1, then back to this build. Also the
+    // path from one Phoenix build to a patched one.
+    let (mut deps, env, host, payload) = fixture(4);
+    migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
+    settle_adoption(&host);
+    let boundary = BOUNDARY.load(&deps.storage).unwrap();
+    set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.1").unwrap();
+    let response = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert!(response.messages.is_empty());
+    assert_eq!(
+        get_contract_version(&deps.storage).unwrap().version,
+        contract::CONTRACT_VERSION
+    );
+    assert_eq!(BOUNDARY.load(&deps.storage).unwrap(), boundary);
+    // Adoption itself still runs only once.
+    let error = migrate(deps.as_mut(), env.clone(), payload)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Phoenix already adopted"), "{error}");
+    // And again: a later build replaces this one.
+    assert!(migrate(deps.as_mut(), env, MigrateMsg::FromCompatible {}).is_ok());
+}
+
+#[test]
+fn from_compatible_refuses_unadopted_or_undone_cores() {
+    // Never adopted: the boundary is absent.
+    let (mut deps, env, _host, _) = fixture(4);
+    let error = migrate(deps.as_mut(), env, MigrateMsg::FromCompatible {})
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("requires adopt_phoenix4856"), "{error}");
+
+    // Adopted, but the threshold or the outgoing seat was later restored.
+    for undo in 0..2 {
+        let (mut deps, env, host, payload) = fixture(4);
+        migrate(deps.as_mut(), env.clone(), payload).unwrap();
+        settle_adoption(&host);
+        {
+            let mut h = host.borrow_mut();
+            if undo == 0 {
+                h.config.threshold = Threshold::AbsolutePercentage {
+                    percentage: PercentageThreshold::Percent(Decimal::percent(75)),
+                };
+            } else {
+                h.members.push(Member {
+                    addr: roster::OUTGOING.to_owned(),
+                    weight: 25,
+                });
+            }
+        }
+        let before = get_contract_version(&deps.storage).unwrap();
+        assert!(migrate(deps.as_mut(), env, MigrateMsg::FromCompatible {}).is_err());
+        assert_eq!(get_contract_version(&deps.storage).unwrap(), before);
+    }
+}
+
 #[test]
 fn ordinary_v2_migration_preserves_state_and_sends_no_phoenix_actions() {
     for version in ["2.4.0", "2.7.0"] {

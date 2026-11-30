@@ -5,8 +5,6 @@ use cosmwasm_std::{
     to_json_binary, to_json_vec, Addr, CosmosMsg, Deps, DepsMut, Empty, Env, Order, Response,
     StdError, StdResult, Storage, SubMsg, Uint128, WasmMsg,
 };
-#[cfg(test)]
-use cw2::get_contract_version;
 use cw4::{
     AdminResponse, Cw4QueryMsg, HooksResponse, Member, MemberListResponse, MemberResponse,
     TotalWeightResponse,
@@ -1195,12 +1193,13 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
             return Err(StdError::generic_err("Phoenix already adopted").into())
         }
     }
-    // A boundary without an adopted configuration means a previous adoption
-    // was rolled back at the code level. Its gated-proposal index is stale, so
-    // require an explicit cleanup instead of adopting over it.
+    // A boundary without an adopted configuration means an earlier adoption
+    // ran and its configuration was later undone. Its gated-proposal index is
+    // stale and no message removes it, so adoption is refused for good rather
+    // than run over it.
     require(
         BOUNDARY.may_load(deps.storage)?.is_none(),
-        "stale adoption boundary; clear it before adopting again",
+        "stale adoption boundary from an earlier adoption",
     )?;
     check_binding(deps.as_ref(), &env)?;
     let info = deps.querier.query_wasm_contract_info(CORE)?;

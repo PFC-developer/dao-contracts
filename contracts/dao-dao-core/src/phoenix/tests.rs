@@ -6,7 +6,7 @@ use cosmwasm_std::{
     Binary, ContractInfoResponse, ContractResult, CosmosMsg, Decimal, OwnedDeps, SystemResult,
     WasmQuery,
 };
-use cw2::set_contract_version;
+use cw2::{get_contract_version, set_contract_version};
 use cw4::Member;
 use dao_interface::state::ProposalModule;
 use dao_voting::threshold::PercentageThreshold;

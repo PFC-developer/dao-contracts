@@ -87,9 +87,7 @@ fn snapshot(start_height: u64, status: Status) -> ProposalSnapshot {
     }
 }
 
-fn fixture(
-    size: usize,
-) -> (
+fn fixture() -> (
     OwnedDeps<MockStorage, MockApi, MockQuerier>,
     Env,
     Rc<RefCell<Host>>,
@@ -133,11 +131,6 @@ fn fixture(
             },
         )
         .unwrap();
-    assert_eq!(
-        size,
-        roster::MEMBERS.len(),
-        "the reviewed roster is fixed by this build"
-    );
     let addresses: Vec<_> = roster::MEMBERS
         .iter()
         .map(|addr| (*addr).to_owned())
@@ -317,8 +310,8 @@ fn fixture(
 
 #[test]
 fn both_removals_set_absolute_three_and_preserve_unrelated_config() {
-    for size in [4] {
-        let (mut deps, env, host, payload) = fixture(size);
+    {
+        let (mut deps, env, host, payload) = fixture();
         let response = migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
         assert_eq!(response.messages.len(), 3);
         for (submsg, destination) in response.messages.iter().zip([GROUP, PROPOSAL]) {
@@ -367,7 +360,7 @@ fn both_removals_set_absolute_three_and_preserve_unrelated_config() {
 #[test]
 fn rejects_changed_identity_admin_and_bindings() {
     for fail in 0..6 {
-        let (mut deps, mut env, host, payload) = fixture(4);
+        let (mut deps, mut env, host, payload) = fixture();
         {
             let mut host = host.borrow_mut();
             match fail {
@@ -390,7 +383,7 @@ fn rejects_changed_identity_admin_and_bindings() {
 
 #[test]
 fn revised_core_and_module_codes_do_not_invalidate_adoption() {
-    let (mut deps, env, host, adoption) = fixture(4);
+    let (mut deps, env, host, adoption) = fixture();
     set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.0").unwrap();
     host.borrow_mut().old_code = 3594;
     host.borrow_mut().module_code = 7777;
@@ -407,7 +400,7 @@ fn adoption_is_decided_by_stored_configuration_not_reported_version() {
     // Code rolled back to the predecessor after adoption: the reported
     // version is 2.4.0 again, but the group and the proposal module still
     // hold the adopted configuration. Adoption must not run a second time.
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     {
         let mut h = host.borrow_mut();
         h.members.remove(0);
@@ -423,7 +416,7 @@ fn adoption_is_decided_by_stored_configuration_not_reported_version() {
 
     // A roster that is neither the reviewed one nor the adopted one is refused
     // rather than guessed at, whatever the version string says.
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     host.borrow_mut().members.push(Member {
         addr: "fixture-unreviewed".to_owned(),
         weight: 25,
@@ -438,7 +431,7 @@ fn adoption_is_decided_by_stored_configuration_not_reported_version() {
 
     // A boundary left by a rolled-back adoption is not adopted over silently,
     // even though the live roster is back to the reviewed one.
-    let (mut deps, env, _host, payload) = fixture(4);
+    let (mut deps, env, _host, payload) = fixture();
     migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
     let error = migrate(deps.as_mut(), env, payload)
         .unwrap_err()
@@ -459,7 +452,7 @@ fn settle_adoption(host: &Rc<RefCell<Host>>) {
 fn adopted_core_moves_between_builds_with_from_compatible() {
     // Adopted, then moved to stock 2.7.1, then back to this build. Also the
     // path from one Phoenix build to a patched one.
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
     settle_adoption(&host);
     let boundary = BOUNDARY.load(&deps.storage).unwrap();
@@ -483,33 +476,63 @@ fn adopted_core_moves_between_builds_with_from_compatible() {
 #[test]
 fn from_compatible_refuses_unadopted_or_undone_cores() {
     // Never adopted: the boundary is absent.
-    let (mut deps, env, _host, _) = fixture(4);
+    let (mut deps, env, _host, _) = fixture();
     let error = migrate(deps.as_mut(), env, MigrateMsg::FromCompatible {})
         .unwrap_err()
         .to_string();
     assert!(error.contains("requires adopt_phoenix4856"), "{error}");
 
-    // Adopted, but the threshold or the outgoing seat was later restored.
-    for undo in 0..2 {
-        let (mut deps, env, host, payload) = fixture(4);
-        migrate(deps.as_mut(), env.clone(), payload).unwrap();
+    // Adopted, but the threshold was later moved off the pinned value.
+    let (mut deps, env, host, payload) = fixture();
+    migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
+    settle_adoption(&host);
+    host.borrow_mut().config.threshold = Threshold::AbsolutePercentage {
+        percentage: PercentageThreshold::Percent(Decimal::percent(75)),
+    };
+    let before = get_contract_version(&deps.storage).unwrap();
+    let error = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {})
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("adopted threshold was undone"), "{error}");
+    assert_eq!(get_contract_version(&deps.storage).unwrap(), before);
+    let error = migrate(deps.as_mut(), env, payload)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stale adoption boundary"), "{error}");
+}
+
+#[test]
+fn rotated_roster_does_not_trap_an_adopted_core() {
+    // After adoption, governance may rotate members on this build: re-seat
+    // the outgoing address, or return to exactly the reviewed four. The core
+    // must still move between builds, and adoption must still refuse.
+    for rotation in 0..2 {
+        let (mut deps, env, host, payload) = fixture();
+        migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
         settle_adoption(&host);
         {
             let mut h = host.borrow_mut();
-            if undo == 0 {
-                h.config.threshold = Threshold::AbsolutePercentage {
-                    percentage: PercentageThreshold::Percent(Decimal::percent(75)),
-                };
-            } else {
+            h.members.push(Member {
+                addr: roster::OUTGOING.to_owned(),
+                weight: 25,
+            });
+            if rotation == 1 {
                 h.members.push(Member {
-                    addr: roster::OUTGOING.to_owned(),
+                    addr: "fixture-rotated".to_owned(),
                     weight: 25,
                 });
             }
         }
-        let before = get_contract_version(&deps.storage).unwrap();
-        assert!(migrate(deps.as_mut(), env, MigrateMsg::FromCompatible {}).is_err());
-        assert_eq!(get_contract_version(&deps.storage).unwrap(), before);
+        set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.1").unwrap();
+        migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+        assert_eq!(
+            get_contract_version(&deps.storage).unwrap().version,
+            contract::CONTRACT_VERSION
+        );
+        let error = migrate(deps.as_mut(), env, payload)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Phoenix already adopted"), "{error}");
     }
 }
 
@@ -538,7 +561,7 @@ fn ordinary_v2_migration_preserves_state_and_sends_no_phoenix_actions() {
 #[test]
 fn rejects_roster_weight_snapshot_or_config_drift() {
     for fail in 0..6 {
-        let (mut deps, env, host, payload) = fixture(4);
+        let (mut deps, env, host, payload) = fixture();
         {
             let mut host = host.borrow_mut();
             match fail {
@@ -565,14 +588,14 @@ fn rejects_actionable_legacy_and_changed_proposal_count() {
             expiration: cw_utils::Expiration::Never {},
         },
     ] {
-        let (mut deps, env, host, payload) = fixture(4);
+        let (mut deps, env, host, payload) = fixture();
         host.borrow_mut().proposals[0].proposal.status = status;
         assert!(migrate(deps.as_mut(), env, payload)
             .unwrap_err()
             .to_string()
             .contains("resolve legacy proposal 1"));
     }
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     host.borrow_mut().proposals.clear();
     assert!(migrate(deps.as_mut(), env, payload)
         .unwrap_err()
@@ -599,7 +622,7 @@ fn fixture_msg(tag: &str) -> Vec<CosmosMsg> {
 
 #[test]
 fn guards_same_block_execution_and_first_new_proposal_snapshot() {
-    let (mut deps, mut env, host, payload) = fixture(4);
+    let (mut deps, mut env, host, payload) = fixture();
     migrate(deps.as_mut(), env.clone(), payload).unwrap();
     let adoption_height = env.block.height;
     let msgs = fixture_msg("stale");
@@ -621,7 +644,7 @@ fn guards_same_block_execution_and_first_new_proposal_snapshot() {
 
 #[test]
 fn scans_all_pages_through_the_reviewed_proposal_count() {
-    let (mut deps, env, host, mut payload) = fixture(4);
+    let (mut deps, env, host, mut payload) = fixture();
     let count = 307;
     host.borrow_mut().proposals = (1..=count)
         .map(|id| ProposalRecord {
@@ -663,7 +686,7 @@ fn ordinary_execute_does_not_deserialize_rotation() {
 #[test]
 fn send_activation_uses_full_delay_and_can_be_cancelled() {
     use cosmwasm_std::{coin, BankMsg};
-    let (mut deps, mut env, _, payload) = fixture(4);
+    let (mut deps, mut env, _, payload) = fixture();
     let message = CosmosMsg::Bank(BankMsg::Send {
         to_address: "fixture-recipient".to_owned(),
         amount: vec![coin(1, "fixture")],
@@ -701,7 +724,7 @@ fn send_activation_uses_full_delay_and_can_be_cancelled() {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn migration_options_keep_admin_and_delay_send() {
-    let (mut deps, mut env, _, mut payload) = fixture(4);
+    let (mut deps, mut env, _, mut payload) = fixture();
     let MigrateMsg::AdoptPhoenix4856 { governance, .. } = &mut payload else {
         panic!("expected adoption fixture")
     };
@@ -764,7 +787,7 @@ fn membership_changes_refuse_weights_that_make_two_directors_enough() {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn sudo_rotation_updates_exactly_one_equal_weight_seat_even_while_paused() {
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     let rotation = SudoMsg::ReplaceBoardMember {
         outgoing: roster::MEMBERS[1].to_owned(),
         incoming: "fixture-next".to_owned(),

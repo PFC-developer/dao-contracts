@@ -409,17 +409,25 @@ fn adoption_state(deps: Deps) -> StdResult<AdoptionState> {
     if actual == expected {
         return Ok(AdoptionState::Needed);
     }
-    let cfg: ProposalConfig = deps
-        .querier
-        .query_wasm_smart(PROPOSAL, &ProposalQuery::Config {})?;
-    let applied = roster.iter().all(|member| member.addr != outgoing)
-        && matches!(cfg.threshold, Threshold::AbsoluteCount { threshold } if threshold == YES_WEIGHT);
+    let applied =
+        roster.iter().all(|member| member.addr != outgoing) && holds_adopted_threshold(deps)?;
     if applied {
         return Ok(AdoptionState::Applied);
     }
     Err(StdError::generic_err(
         "configuration is neither the reviewed pre-adoption state nor adopted",
     ))
+}
+
+/// Whether the proposal module holds the threshold adoption sets. The Phoenix
+/// build pins it, so unlike the roster it does not move under later
+/// governance.
+fn holds_adopted_threshold(deps: Deps) -> StdResult<bool> {
+    let cfg: ProposalConfig = deps
+        .querier
+        .query_wasm_smart(PROPOSAL, &ProposalQuery::Config {})?;
+    Ok(cfg.dao == CORE
+        && matches!(cfg.threshold, Threshold::AbsoluteCount { threshold } if threshold == YES_WEIGHT))
 }
 
 fn check_roster(deps: Deps, height: u64, outgoing: &str) -> StdResult<()> {
@@ -1145,14 +1153,18 @@ pub(crate) fn guard_reply(_deps: DepsMut, _env: &Env, _id: u64) -> StdResult<Opt
 }
 
 /// `from_compatible` on Phoenix: allowed only for a core that adoption has
-/// already run on and whose DAO still enforces the adopted configuration.
-/// Adoption's boundary is in storage (nothing removes it), and the stored
-/// roster and threshold read as adopted. That covers an upgrade to a patched
-/// Phoenix build and a return from stock code. Only the reported version
-/// changes; no Phoenix action runs. A core that was never adopted still has
-/// to go through `adopt_phoenix4856`, and one whose adopted configuration
-/// was undone is refused, because its gated-proposal index no longer matches
-/// what the DAO enforces.
+/// already run on and whose proposal module still holds the adopted
+/// threshold. Adoption's boundary is in storage (nothing removes it). That
+/// covers an upgrade to a patched Phoenix build and a return from stock code.
+/// Only the reported version changes; no Phoenix action runs. A core that was
+/// never adopted still has to go through `adopt_phoenix4856`, and one whose
+/// threshold was moved off the pinned value is refused.
+///
+/// The roster is deliberately not consulted. After adoption, governance can
+/// rotate members on this build (`SendAsDao`, board proposals), including
+/// re-seating the outgoing address or returning to the original four seats.
+/// Gating the build upgrade on the roster would trap such a core on its
+/// current code: neither `from_compatible` nor adoption would accept it.
 fn migrate_adopted(deps: DepsMut, env: Env) -> Result<Response, ContractError> {
     require(
         BOUNDARY.may_load(deps.storage)?.is_some(),
@@ -1160,11 +1172,13 @@ fn migrate_adopted(deps: DepsMut, env: Env) -> Result<Response, ContractError> {
     )?;
     let _config: dao_interface::state::Config = CONFIG.load(deps.storage)?;
     require(
-        matches!(adoption_state(deps.as_ref())?, AdoptionState::Applied),
-        "adopted configuration was undone",
+        holds_adopted_threshold(deps.as_ref())?,
+        "adopted threshold was undone",
     )?;
-    Ok(contract::migrate(deps, env, UpstreamMigrate::FromCompatible {})?
-        .add_attribute("action", "migrate_adopted_phoenix"))
+    Ok(
+        contract::migrate(deps, env, UpstreamMigrate::FromCompatible {})?
+            .add_attribute("action", "migrate_adopted_phoenix"),
+    )
 }
 
 /// Dispatch using the host-provided contract address. A normal migration
@@ -1212,23 +1226,30 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
     // and this build, while a version string survives a rollback and can be
     // written by any code.
     let _config: dao_interface::state::Config = CONFIG.load(deps.storage)?;
-    // Adoption is decided from the configuration the DAO enforces: the stored
-    // roster and the proposal module's threshold. Neither a reported version
-    // nor a boundary left by an earlier adoption decides it.
+    // Adoption leaves its boundary in storage and nothing removes it, so a
+    // stored boundary means adoption ran, whatever the roster now looks like:
+    // governance can rotate members afterwards, even back to the reviewed
+    // four. The pinned threshold tells an adopted core from one whose
+    // adoption was undone. That core's gated-proposal index is stale and no
+    // message removes it, so adoption is refused for good rather than run
+    // over it.
+    if BOUNDARY.may_load(deps.storage)?.is_some() {
+        let message = if holds_adopted_threshold(deps.as_ref())? {
+            "Phoenix already adopted"
+        } else {
+            "stale adoption boundary from an earlier adoption"
+        };
+        return Err(StdError::generic_err(message).into());
+    }
+    // Without a boundary, adoption is decided from the configuration the DAO
+    // enforces: the stored roster and the proposal module's threshold. A
+    // reported version does not decide it.
     match adoption_state(deps.as_ref())? {
         AdoptionState::Needed => {}
         AdoptionState::Applied => {
             return Err(StdError::generic_err("Phoenix already adopted").into())
         }
     }
-    // A boundary without an adopted configuration means an earlier adoption
-    // ran and its configuration was later undone. Its gated-proposal index is
-    // stale and no message removes it, so adoption is refused for good rather
-    // than run over it.
-    require(
-        BOUNDARY.may_load(deps.storage)?.is_none(),
-        "stale adoption boundary from an earlier adoption",
-    )?;
     check_binding(deps.as_ref(), &env)?;
     let info = deps.querier.query_wasm_contract_info(CORE)?;
     require(

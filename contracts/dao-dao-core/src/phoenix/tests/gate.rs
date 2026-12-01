@@ -58,7 +58,7 @@ fn attribute<'a>(response: &'a Response, key: &str) -> Option<&'a str> {
 
 // Adopt with the given proposals already created after the reviewed one.
 fn adopted(after_review: &[Status]) -> (Fixture, Response) {
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     for status in after_review {
         push(&host, env.block.height - 1, *status);
     }
@@ -68,7 +68,7 @@ fn adopted(after_review: &[Status]) -> (Fixture, Response) {
 
 #[test]
 fn hook_is_untouched_before_adoption() {
-    let (mut deps, env, _, _) = fixture(4);
+    let (mut deps, env, _, _) = fixture();
     let msgs = fixture_msg("early");
     let response = hook(deps.as_mut(), &env, &msgs).unwrap();
     assert_eq!(response, Response::new().add_messages(msgs));
@@ -149,6 +149,105 @@ fn adoption_without_unresolved_proposals_reports_none() {
 }
 
 #[test]
+fn from_compatible_gates_unresolved_proposals_from_the_stock_interval() {
+    let ((mut deps, mut env, host), _) = adopted(&[Status::Open]);
+    settle_adoption(&host);
+    set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.1").unwrap();
+    env.block.height += 10;
+    push(&host, env.block.height - 1, Status::Executed);
+    let stale = push(&host, env.block.height - 1, Status::Passed);
+
+    let response = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&response, "gated_proposals"), Some("4"));
+    assert_eq!(gated(&deps), vec![2, stale]);
+    assert_eq!(cursor(&deps), stale);
+
+    let same_block = push(&host, env.block.height, Status::Open);
+    env.block.height += 1;
+    let fresh = push(&host, env.block.height, Status::Executed);
+    assert!(hook(deps.as_mut(), &env, &msgs_of(&host, fresh)).is_ok());
+    assert_eq!(gated(&deps), vec![2, stale, same_block]);
+
+    set_status(&host, stale, Status::Executed);
+    let error = hook(deps.as_mut(), &env, &msgs_of(&host, stale))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("proposal 4 predates the membership"),
+        "{error}"
+    );
+}
+
+#[test]
+fn from_compatible_retires_proposals_already_executed_under_stock_code() {
+    let ((mut deps, mut env, host), _) = adopted(&[Status::Passed, Status::Open]);
+    settle_adoption(&host);
+    set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.1").unwrap();
+    env.block.height += 10;
+    set_status(&host, 2, Status::Executed);
+
+    let response = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&response, "pruned"), Some("1"));
+    assert_eq!(gated(&deps), vec![3]);
+
+    env.block.height += 1;
+    let repeated = msgs_of(&host, 2);
+    let fresh = push(&host, env.block.height, Status::Executed);
+    set_msgs(&host, fresh, &repeated);
+    assert!(hook(deps.as_mut(), &env, &repeated).is_ok());
+}
+
+#[test]
+fn compatible_migration_pruning_resumes_from_the_saved_cursor() {
+    let batch = PROPOSALS_PER_CHECKPOINT as usize;
+    let ((mut deps, mut env, host), _) = adopted(&vec![Status::Passed; batch + 1]);
+    settle_adoption(&host);
+    for id in 2..=batch as u64 + 2 {
+        set_status(&host, id, Status::Executed);
+    }
+
+    env.block.height += 1;
+    let first = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&first, "prune_complete"), Some("false"));
+    assert_eq!(gated(&deps), vec![batch as u64 + 2]);
+
+    env.block.height += 1;
+    let second = migrate(deps.as_mut(), env, MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&second, "pruned"), Some("1"));
+    assert_eq!(attribute(&second, "prune_complete"), Some("true"));
+    assert!(gated(&deps).is_empty());
+}
+
+#[test]
+fn ordinary_executions_retire_rows_left_by_stock_code_without_another_migration() {
+    // More gated proposals ran under stock code than one migration retires.
+    // The default build has no checkpoint, so ordinary executions must clear
+    // the rest; another migration would also block every open proposal.
+    let batch = PROPOSALS_PER_CHECKPOINT as usize;
+    let ((mut deps, mut env, host), _) = adopted(&vec![Status::Passed; batch + 1]);
+    settle_adoption(&host);
+    for id in 2..=batch as u64 + 2 {
+        set_status(&host, id, Status::Executed);
+    }
+    env.block.height += 1;
+    let response = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&response, "prune_complete"), Some("false"));
+    let left = batch as u64 + 2;
+    assert_eq!(gated(&deps), vec![left]);
+
+    env.block.height += 1;
+    let repeated = msgs_of(&host, left);
+    // Until it is retired, the leftover row refuses its own payload.
+    assert!(hook(deps.as_mut(), &env, &repeated).is_err());
+    assert!(hook(deps.as_mut(), &env, &fixture_msg("unrelated")).is_ok());
+    assert!(gated(&deps).is_empty());
+    let fresh = push(&host, env.block.height, Status::Executed);
+    set_msgs(&host, fresh, &repeated);
+    env.block.height += 1;
+    assert!(hook(deps.as_mut(), &env, &repeated).is_ok());
+}
+
+#[test]
 fn settled_gated_proposals_are_dropped_by_a_proposal_with_the_same_messages() {
     for status in [
         Status::Rejected,
@@ -171,7 +270,7 @@ fn settled_gated_proposals_are_dropped_by_a_proposal_with_the_same_messages() {
 }
 
 #[test]
-fn every_execution_retires_a_few_settled_entries_but_never_an_executed_one() {
+fn every_execution_retires_a_few_settled_entries_but_never_the_running_one() {
     let after_review = vec![Status::Open; 3 * ROWS_PRUNED_PER_EXECUTION];
     let ((mut deps, mut env, host), _) = adopted(&after_review);
     let rows = after_review.len() as u64;
@@ -182,22 +281,21 @@ fn every_execution_retires_a_few_settled_entries_but_never_an_executed_one() {
     assert!(hook(deps.as_mut(), &env, &later).is_ok());
     assert_eq!(gated(&deps).len() as u64, rows);
 
-    // A blocked proposal the module reports as executed keeps its entry: it
-    // may be the one whose execution is about to be refused.
+    // A blocked proposal the module reports as executed, running with its own
+    // messages, is refused rather than retired: it may be the one whose
+    // execution this hook is deciding.
     for id in 2..=rows + 1 {
         set_status(&host, id, Status::Executed);
     }
-    for _ in 0..3 {
-        assert!(hook(deps.as_mut(), &env, &later).is_ok());
-    }
-    assert_eq!(gated(&deps).len() as u64, rows);
     assert!(hook(deps.as_mut(), &env, &msgs_of(&host, 2)).is_err());
+    assert_eq!(gated(&deps).len() as u64, rows);
 
-    // Rejected ones go a batch at a time, and the walk wraps around.
-    for id in 2..=rows + 1 {
+    // Rejected rows, and executed rows whose messages differ from the running
+    // ones, go a batch at a time, and the walk wraps around.
+    for id in 2..=rows / 2 + 1 {
         set_status(&host, id, Status::Rejected);
     }
-    for remaining in [2, 1, 0, 0] {
+    for remaining in [2, 1, 1, 0] {
         assert!(hook(deps.as_mut(), &env, &later).is_ok());
         assert_eq!(
             gated(&deps).len(),
@@ -211,7 +309,7 @@ fn every_execution_retires_a_few_settled_entries_but_never_an_executed_one() {
 fn settled_payload_is_usable_again_however_many_proposals_blocked_it() {
     let shared = fixture_msg("shared");
     let block = |rows: usize| {
-        let (mut deps, env, host, payload) = fixture(4);
+        let (mut deps, env, host, payload) = fixture();
         for _ in 0..rows {
             let id = push(&host, env.block.height - 1, Status::Open);
             set_msgs(&host, id, &shared);
@@ -270,7 +368,7 @@ fn default_build_finishes_a_long_boundary_height_tail_itself() {
 #[test]
 fn proposal_without_messages_is_reported_but_never_filed() {
     // v2.4.0 marks a proposal with no messages executed without calling the core.
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     let empty = push(&host, env.block.height - 1, Status::Open);
     set_msgs(&host, empty, &[]);
     let response = migrate(deps.as_mut(), env.clone(), payload).unwrap();
@@ -284,7 +382,7 @@ fn proposal_without_messages_is_reported_but_never_filed() {
 
 #[test]
 fn proposal_payload_must_be_verified_before_a_boundary_can_commit() {
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     let id = push(&host, env.block.height - 1, Status::Open);
     host.borrow_mut().extra = Some(Box::new(move |query| match query {
         WasmQuery::Smart { contract_addr, msg }
@@ -371,7 +469,7 @@ fn boundary_height_scan_pages_through_every_proposal() {
 
 #[test]
 fn unresolved_reviewed_proposal_still_fails() {
-    let (mut deps, env, host, mut payload) = fixture(4);
+    let (mut deps, env, host, mut payload) = fixture();
     push(&host, env.block.height - 1, Status::Open);
     let MigrateMsg::AdoptPhoenix4856 {
         expected_proposal_count,
@@ -391,7 +489,7 @@ fn unresolved_reviewed_proposal_still_fails() {
 
 #[test]
 fn any_number_of_unresolved_proposals_can_be_gated() {
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     let open = 5 * MAX_GATED_PER_PAYLOAD;
     for _ in 0..open {
         push(&host, env.block.height - 1, Status::Open);
@@ -417,7 +515,7 @@ fn any_number_of_unresolved_proposals_can_be_gated() {
 
 #[test]
 fn only_executions_sharing_messages_with_too_many_blocked_proposals_fail() {
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     let shared = fixture_msg("shared");
     for _ in 0..=MAX_GATED_PER_PAYLOAD {
         let id = push(&host, env.block.height - 1, Status::Open);
@@ -475,7 +573,7 @@ fn settled(after_review: &[Status]) -> Fixture {
 fn swap_member() -> Vec<MemberChange> {
     vec![
         MemberChange::Remove {
-            address: "fixture-member-1".to_owned(),
+            address: roster::MEMBERS[1].to_owned(),
         },
         MemberChange::Add {
             address: "fixture-next".to_owned(),
@@ -495,7 +593,7 @@ fn replacement_with_an_open_proposal_succeeds_and_gates_it() {
         deps.as_mut(),
         env.clone(),
         SudoMsg::ReplaceBoardMember {
-            outgoing: "fixture-member-1".to_owned(),
+            outgoing: roster::MEMBERS[1].to_owned(),
             incoming: "fixture-next".to_owned(),
             expected_weight: 25,
         },
@@ -1006,7 +1104,7 @@ fn checkpoint_advances_a_long_boundary_height_tail() {
 
 #[test]
 fn adoption_requires_the_reviewed_group_hooks() {
-    let (mut deps, env, host, mut payload) = fixture(4);
+    let (mut deps, env, host, mut payload) = fixture();
     host.borrow_mut().hooks = vec!["fixture-hook".to_owned()];
     assert!(migrate(deps.as_mut(), env.clone(), payload.clone())
         .unwrap_err()
@@ -1242,7 +1340,7 @@ fn two_membership_actions_succeed_in_one_block() {
     sudo(
         deps.as_mut(),
         env.clone(),
-        replace("fixture-member-1", "fixture-next-1"),
+        replace(roster::MEMBERS[1], "fixture-next-1"),
     )
     .unwrap();
     {
@@ -1255,7 +1353,7 @@ fn two_membership_actions_succeed_in_one_block() {
     sudo(
         deps.as_mut(),
         env.clone(),
-        replace("fixture-member-2", "fixture-next-2"),
+        replace(roster::MEMBERS[2], "fixture-next-2"),
     )
     .unwrap();
     assert_eq!(
@@ -1435,7 +1533,7 @@ fn checkpoint_reports_its_pruning_and_tail_progress() {
 #[test]
 fn adoption_requires_the_reviewed_proposal_module_hooks() {
     for vote in [false, true] {
-        let (mut deps, env, host, mut payload) = fixture(4);
+        let (mut deps, env, host, mut payload) = fixture();
         let hook = vec!["fixture-hook".to_owned()];
         if vote {
             host.borrow_mut().vote_hooks = hook.clone();
@@ -1466,7 +1564,7 @@ fn adoption_requires_the_reviewed_proposal_module_hooks() {
 
 #[test]
 fn opening_proposals_cannot_stop_adoption() {
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     let extra = 100;
     for _ in 0..MAX_PROPOSALS_TO_CHECK + extra {
         push(&host, env.block.height - 1, Status::Open);
@@ -1488,7 +1586,7 @@ fn opening_proposals_cannot_stop_adoption() {
     assert!(hook(deps.as_mut(), &env, &msgs_of(&host, count)).is_err());
 
     // The reviewed range itself has to fit the window.
-    let (mut deps, env, host, mut payload) = fixture(4);
+    let (mut deps, env, host, mut payload) = fixture();
     for _ in 0..MAX_PROPOSALS_TO_CHECK {
         push(&host, env.block.height - 1, Status::Executed);
     }
@@ -1509,7 +1607,7 @@ fn opening_proposals_cannot_stop_adoption() {
 #[cfg(not(feature = "phoenix-rotation"))]
 #[test]
 fn default_build_classifies_the_rest_at_the_first_execution() {
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     for _ in 0..MAX_PROPOSALS_TO_CHECK + 100 {
         push(&host, env.block.height - 1, Status::Open);
     }
@@ -1525,7 +1623,7 @@ fn default_build_classifies_the_rest_at_the_first_execution() {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn governance_build_classifies_the_rest_by_checkpoint() {
-    let (mut deps, env, host, payload) = fixture(4);
+    let (mut deps, env, host, payload) = fixture();
     for _ in 0..2 * MAX_PROPOSALS_TO_CHECK + 1 {
         push(&host, env.block.height - 1, Status::Open);
     }

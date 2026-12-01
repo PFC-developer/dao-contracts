@@ -2923,6 +2923,7 @@
     "description": "This contract is built in two forms: the default build, and the build with the `phoenix-rotation` feature, which adds the host-authorized governance controls. The Phoenix address uses a one-time adoption; other DAO instances accept the upstream migration messages.\n\nThe migration must be the adoption proposal's last message. The outgoing code dispatches anything placed after it, under none of this contract's checks.",
     "oneOf": [
       {
+        "description": "On Phoenix, resume an adopted core and set a new proposal boundary. Unresolved proposals from before the new boundary stay blocked. Each migration prunes a batch of settled entries from the gate index. `prune_complete` reports whether the scan reached the end and reset the cursor for the next pass.",
         "type": "object",
         "required": [
           "from_compatible"
@@ -2967,6 +2968,7 @@
         "additionalProperties": false
       },
       {
+        "description": "One-time adoption for the Phoenix core. The director roster is fixed by this build (`roster::MEMBERS`), including the required removal. The stored roster and proposal threshold determine whether adoption is still needed.",
         "type": "object",
         "required": [
           "adopt_phoenix4856"
@@ -2976,10 +2978,8 @@
             "type": "object",
             "required": [
               "expected_creation_policy",
-              "expected_members",
               "expected_proposal_config",
-              "expected_proposal_count",
-              "outgoing"
+              "expected_proposal_count"
             ],
             "properties": {
               "expected_creation_policy": {
@@ -2993,15 +2993,13 @@
                   "type": "string"
                 }
               },
-              "expected_members": {
-                "description": "Complete, reviewed current roster. Every address must be a distinct 25-weight seat.",
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              },
               "expected_proposal_config": {
-                "$ref": "#/definitions/ProposalConfig"
+                "description": "The proposal module configuration at the review snapshot.",
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/ProposalConfig"
+                  }
+                ]
               },
               "expected_proposal_count": {
                 "description": "Proposal count at the review snapshot. Every proposal up to it must be resolved. Later proposals do not stop adoption, however many there are, but any of them still unresolved at adoption is permanently blocked from executing. Adoption classifies at most 512 proposals; later ones are classified afterwards, before anything executes.",
@@ -3034,10 +3032,6 @@
                     "type": "null"
                   }
                 ]
-              },
-              "outgoing": {
-                "description": "One exact outgoing address from the implementation record.",
-                "type": "string"
               }
             },
             "additionalProperties": false

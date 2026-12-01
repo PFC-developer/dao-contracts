@@ -98,8 +98,8 @@ fn settle(host: &Rc<RefCell<Host>>, seated: bool) {
 
 /// Adopt with `size` reviewed members and a seated governance voter.
 #[cfg(feature = "phoenix-rotation")]
-fn adopted_with_seat(size: usize) -> (MockDeps, Env, Rc<RefCell<Host>>, Rc<RefCell<u64>>) {
-    let (mut deps, env, host, mut payload) = fixture(size);
+fn adopted_with_seat() -> (MockDeps, Env, Rc<RefCell<Host>>, Rc<RefCell<u64>>) {
+    let (mut deps, env, host, mut payload) = fixture();
     let code = install_seats(&host);
     with_options(&mut payload, options(Some(seat(SEAT_CODE))));
     let response = migrate(deps.as_mut(), env.clone(), payload).unwrap();
@@ -110,7 +110,7 @@ fn adopted_with_seat(size: usize) -> (MockDeps, Env, Rc<RefCell<Host>>, Rc<RefCe
                 addr: SEAT_ADDR.to_owned(),
                 weight: SEAT_WEIGHT
             }],
-            remove: vec!["fixture-member-0".to_owned()],
+            remove: vec![roster::MEMBERS[0].to_owned()],
         }
     );
     settle(&host, true);
@@ -138,12 +138,12 @@ fn update(host: &Rc<RefCell<Host>>, changes: Vec<MemberChange>) -> SudoMsg {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn a_seat_upgrade_preserves_its_address_binding() {
-    let (mut deps, env, _, code) = adopted_with_seat(5);
+    let (mut deps, env, _, code) = adopted_with_seat();
     *code.borrow_mut() = SEAT_CODE + 1;
     assert!(sudo(
         deps.as_mut(),
         env,
-        replace("fixture-member-1", "fixture-next")
+        replace(roster::MEMBERS[1], "fixture-next")
     )
     .is_ok());
 }
@@ -151,7 +151,7 @@ fn a_seat_upgrade_preserves_its_address_binding() {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn seat_address_changes_and_clears_only_while_unseated() {
-    let (mut deps, env, host, _) = adopted_with_seat(5);
+    let (mut deps, env, host, _) = adopted_with_seat();
     let other = GovernanceSeat {
         address: OTHER_SEAT.to_owned(),
         code_id: SEAT_CODE,
@@ -207,12 +207,16 @@ fn give_seat_untrusted_admin(host: &Rc<RefCell<Host>>) {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn untrusted_seat_admin_blocks_only_actions_that_keep_it_seated() {
-    let (mut deps, env, host, _) = adopted_with_seat(5);
+    let (mut deps, env, host, _) = adopted_with_seat();
     give_seat_untrusted_admin(&host);
+    // Adoption leaves three directors beside the seat, so a removal would
+    // fail the size check first. Adding a director keeps the seat seated and
+    // nothing else, which isolates the admin check.
     let keep = update(
         &host,
-        vec![MemberChange::Remove {
-            address: "fixture-member-1".to_owned(),
+        vec![MemberChange::Add {
+            address: "fixture-next".to_owned(),
+            weight: SEAT_WEIGHT,
         }],
     );
     assert!(sudo(deps.as_mut(), env.clone(), keep)
@@ -234,14 +238,16 @@ fn untrusted_seat_admin_blocks_only_actions_that_keep_it_seated() {
         }
     );
     // The same holds for the single-seat replacement action.
-    let (mut deps, env, host, _) = adopted_with_seat(5);
+    let (mut deps, env, host, _) = adopted_with_seat();
     give_seat_untrusted_admin(&host);
     assert!(sudo(
         deps.as_mut(),
         env.clone(),
-        replace("fixture-member-1", "fixture-next")
+        replace(roster::MEMBERS[1], "fixture-next")
     )
-    .is_err());
+    .unwrap_err()
+    .to_string()
+    .contains("unexpected seat admin"));
     assert!(sudo(deps.as_mut(), env, replace(SEAT_ADDR, "fixture-next")).is_ok());
 }
 
@@ -250,7 +256,7 @@ fn untrusted_seat_admin_blocks_only_actions_that_keep_it_seated() {
 fn membership_actions_restore_threshold_and_proposal_modules() {
     let other = Addr::unchecked("fixture-second-module");
     for primary_disabled in [false, true] {
-        let (mut deps, env, host, payload) = fixture(4);
+        let (mut deps, env, host, payload) = fixture();
         migrate(deps.as_mut(), env.clone(), payload).unwrap();
         settle(&host, false);
         // The board lowers the threshold and routes execution to another module.
@@ -285,7 +291,7 @@ fn membership_actions_restore_threshold_and_proposal_modules() {
                 .unwrap();
         }
         let action = if primary_disabled {
-            replace("fixture-member-1", "fixture-next")
+            replace(roster::MEMBERS[1], "fixture-next")
         } else {
             update(
                 &host,
@@ -350,7 +356,7 @@ fn membership_actions_restore_threshold_and_proposal_modules() {
 #[test]
 fn membership_actions_still_fail_on_drift_the_core_cannot_restore() {
     for fail in 1..4 {
-        let (mut deps, env, host, payload) = fixture(4);
+        let (mut deps, env, host, payload) = fixture();
         migrate(deps.as_mut(), env.clone(), payload).unwrap();
         settle(&host, false);
         match fail {
@@ -362,7 +368,7 @@ fn membership_actions_still_fail_on_drift_the_core_cannot_restore() {
             sudo(
                 deps.as_mut(),
                 env.clone(),
-                replace("fixture-member-1", "fixture-next")
+                replace(roster::MEMBERS[1], "fixture-next")
             )
             .is_err(),
             "case {fail}"
@@ -380,7 +386,7 @@ fn membership_actions_still_fail_on_drift_the_core_cannot_restore() {
 
 #[test]
 fn seated_seat_allows_at_most_four_directors() {
-    let (deps, _, host, _) = fixture(4);
+    let (deps, _, host, _) = fixture();
     install_seats(&host);
     let approved = seat(SEAT_CODE);
     let roster = |directors: usize| {
@@ -436,13 +442,21 @@ fn seated_seat_allows_at_most_four_directors() {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn adoption_refuses_five_directors_with_a_seated_seat() {
-    let (mut deps, env, host, mut payload) = fixture(5);
+    let (mut deps, env, host, mut payload) = fixture();
     install_seats(&host);
     let mut opts = options(Some(seat(SEAT_CODE)));
-    opts.membership_changes = vec![MemberChange::Add {
-        address: "fixture-next".to_owned(),
-        weight: SEAT_WEIGHT,
-    }];
+    // Adoption always removes one reviewed seat, so two additions are needed
+    // to reach five directors beside the seated seat.
+    opts.membership_changes = vec![
+        MemberChange::Add {
+            address: "fixture-next".to_owned(),
+            weight: SEAT_WEIGHT,
+        },
+        MemberChange::Add {
+            address: "fixture-next-2".to_owned(),
+            weight: SEAT_WEIGHT,
+        },
+    ];
     with_options(&mut payload, opts);
     assert!(migrate(deps.as_mut(), env, payload)
         .unwrap_err()
@@ -454,7 +468,7 @@ fn adoption_refuses_five_directors_with_a_seated_seat() {
 #[test]
 fn adoption_configures_voting_rules_for_a_governance_seat() {
     for period in [6, 7] {
-        let (mut deps, env, host, mut payload) = fixture(4);
+        let (mut deps, env, host, mut payload) = fixture();
         install_seats(&host);
         let config = {
             let mut h = host.borrow_mut();
@@ -505,7 +519,7 @@ fn veto_only_seat_is_recorded_without_a_ballot_and_can_be_seated_later() {
         opts
     };
     for refused in [None, Some(veto(GOV))] {
-        let (mut deps, env, host, mut payload) = fixture(4);
+        let (mut deps, env, host, mut payload) = fixture();
         install_seats(&host);
         with_options(&mut payload, veto_only(refused));
         assert!(migrate(deps.as_mut(), env, payload)
@@ -513,7 +527,7 @@ fn veto_only_seat_is_recorded_without_a_ballot_and_can_be_seated_later() {
             .to_string()
             .contains("veto-only seat must be the vetoer"));
     }
-    let (mut deps, env, host, mut payload) = fixture(4);
+    let (mut deps, env, host, mut payload) = fixture();
     install_seats(&host);
     let mut missing_seat = veto_only(Some(veto(SEAT_ADDR)));
     missing_seat.seat = None;
@@ -526,7 +540,7 @@ fn veto_only_seat_is_recorded_without_a_ballot_and_can_be_seated_later() {
         group_update(&response),
         GroupExecute::UpdateMembers {
             add: vec![],
-            remove: vec!["fixture-member-0".to_owned()],
+            remove: vec![roster::MEMBERS[0].to_owned()],
         }
     );
     let CosmosMsg::Wasm(WasmMsg::Execute { msg, .. }) = &response.messages[1].msg else {
@@ -581,7 +595,7 @@ fn governance_veto_requires_open_and_post_passage_windows() {
         veto(Duration::Time(0), true),
         veto(Duration::Height(0), true),
     ] {
-        let (mut deps, env, _, mut payload) = fixture(4);
+        let (mut deps, env, _, mut payload) = fixture();
         let mut opts = options(None);
         opts.veto = Some(refused);
         with_options(&mut payload, opts);
@@ -592,7 +606,7 @@ fn governance_veto_requires_open_and_post_passage_windows() {
     }
 
     for duration in [Duration::Time(1), Duration::Height(1)] {
-        let (mut deps, env, host, mut payload) = fixture(4);
+        let (mut deps, env, host, mut payload) = fixture();
         if matches!(duration, Duration::Height(_)) {
             host.borrow_mut().config.max_voting_period = Duration::Height(10);
             let MigrateMsg::AdoptPhoenix4856 {
@@ -614,7 +628,7 @@ fn governance_veto_requires_open_and_post_passage_windows() {
 #[cfg(not(feature = "phoenix-rotation"))]
 #[test]
 fn default_build_refuses_a_veto_only_seat() {
-    let (mut deps, env, host, mut payload) = fixture(4);
+    let (mut deps, env, host, mut payload) = fixture();
     install_seats(&host);
     let mut opts = options(None);
     opts.migration_admin = MigrationAdmin::KeepCurrentAdmin;
@@ -624,11 +638,11 @@ fn default_build_refuses_a_veto_only_seat() {
         group_update(&response),
         GroupExecute::UpdateMembers {
             add: vec![],
-            remove: vec!["fixture-member-0".to_owned()],
+            remove: vec![roster::MEMBERS[0].to_owned()],
         }
     );
 
-    let (mut deps, env, host, mut payload) = fixture(4);
+    let (mut deps, env, host, mut payload) = fixture();
     install_seats(&host);
     opts.seat_veto_only = true;
     with_options(&mut payload, opts);
@@ -641,7 +655,7 @@ fn default_build_refuses_a_veto_only_seat() {
 #[cfg(feature = "phoenix-rotation")]
 #[test]
 fn reapproving_a_seated_seat_reapplies_its_voting_rules() {
-    let (mut deps, env, host, _) = adopted_with_seat(4);
+    let (mut deps, env, host, _) = adopted_with_seat();
     let reapprove = SudoMsg::SetGovernanceSeat {
         seat: Some(seat(SEAT_CODE)),
     };

@@ -179,6 +179,46 @@ fn from_compatible_gates_unresolved_proposals_from_the_stock_interval() {
 }
 
 #[test]
+fn from_compatible_retires_proposals_already_executed_under_stock_code() {
+    let ((mut deps, mut env, host), _) = adopted(&[Status::Passed, Status::Open]);
+    settle_adoption(&host);
+    set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.1").unwrap();
+    env.block.height += 10;
+    set_status(&host, 2, Status::Executed);
+
+    let response = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&response, "pruned"), Some("1"));
+    assert_eq!(gated(&deps), vec![3]);
+
+    env.block.height += 1;
+    let repeated = msgs_of(&host, 2);
+    let fresh = push(&host, env.block.height, Status::Executed);
+    set_msgs(&host, fresh, &repeated);
+    assert!(hook(deps.as_mut(), &env, &repeated).is_ok());
+}
+
+#[test]
+fn compatible_migration_pruning_resumes_from_the_saved_cursor() {
+    let batch = PROPOSALS_PER_CHECKPOINT as usize;
+    let ((mut deps, mut env, host), _) = adopted(&vec![Status::Passed; batch + 1]);
+    settle_adoption(&host);
+    for id in 2..=batch as u64 + 2 {
+        set_status(&host, id, Status::Executed);
+    }
+
+    env.block.height += 1;
+    let first = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&first, "prune_complete"), Some("false"));
+    assert_eq!(gated(&deps), vec![batch as u64 + 2]);
+
+    env.block.height += 1;
+    let second = migrate(deps.as_mut(), env, MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&second, "pruned"), Some("1"));
+    assert_eq!(attribute(&second, "prune_complete"), Some("true"));
+    assert!(gated(&deps).is_empty());
+}
+
+#[test]
 fn settled_gated_proposals_are_dropped_by_a_proposal_with_the_same_messages() {
     for status in [
         Status::Rejected,

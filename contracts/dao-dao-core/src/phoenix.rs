@@ -48,7 +48,6 @@ const SEAT_WEIGHT: u64 = 25;
 const YES_WEIGHT: Uint128 = Uint128::new(3 * SEAT_WEIGHT as u128);
 const MAX_PROPOSALS_TO_CHECK: u64 = 512;
 const PROPOSALS_PER_QUERY: u64 = 12;
-#[cfg(feature = "phoenix-rotation")]
 const PROPOSALS_PER_CHECKPOINT: u64 = 4 * PROPOSALS_PER_QUERY;
 
 // Bounds the work one execution does for blocked proposals that carry the same
@@ -95,6 +94,9 @@ const GUARDED_BATCH: Item<GuardedBatch> = Item::new("phoenix_guarded_batch_v1");
 pub enum MigrateMsg {
     /// On Phoenix, resume an adopted core and set a new proposal boundary.
     /// Unresolved proposals from before the new boundary stay blocked.
+    /// Each migration prunes a batch of settled entries from the gate index.
+    /// `prune_complete` reports whether the scan reached the end and reset
+    /// the cursor for the next pass.
     FromCompatible {},
     FromV1 {
         dao_uri: Option<String>,
@@ -1141,13 +1143,23 @@ fn migrate_adopted(mut deps: DepsMut, env: Env) -> Result<Response, ContractErro
     )?;
     let checked = boundary.proposal_count;
     let planned = plan_boundary_within(deps.as_ref(), checked, checked, true)?;
+    // Stock code can execute a proposal that Phoenix had gated. Outside the
+    // execution hook, its Executed status means it has settled. Retire these
+    // rows so they do not block a later proposal with the same messages.
+    let (pruned, prune_complete) = prune_rows(
+        deps.branch(),
+        PROPOSALS_PER_CHECKPOINT as usize,
+        is_resolved,
+    )?;
     let height = env.block.height;
     let response = contract::migrate(deps.branch(), env, UpstreamMigrate::FromCompatible {})?;
     let gated = planned.save(deps.storage, height)?;
     Ok(gated_attribute(
         response
             .add_attribute("action", "migrate_adopted_phoenix")
-            .add_attribute("membership_boundary", height.to_string()),
+            .add_attribute("membership_boundary", height.to_string())
+            .add_attribute("pruned", pruned.to_string())
+            .add_attribute("prune_complete", prune_complete.to_string()),
         &gated,
     ))
 }

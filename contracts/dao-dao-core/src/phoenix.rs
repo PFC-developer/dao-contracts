@@ -516,7 +516,7 @@ fn checkpoint_history(mut deps: DepsMut, boundary: &SnapshotBoundary) -> StdResu
     let (pruned, prune_complete) = prune_rows(
         deps.branch(),
         PROPOSALS_PER_CHECKPOINT as usize,
-        is_resolved,
+        |status, _| is_resolved(status),
     )?;
     let through = PENDING_HISTORY
         .may_load(deps.storage)?
@@ -596,12 +596,13 @@ fn remove_indexed(storage: &mut dyn Storage, id: u64, key: Option<PayloadKey>) {
 }
 
 // Walk the index a bounded batch at a time and drop the rows `settled`
-// accepts. The cursor wraps, so repeated calls cover every row. Returns the
-// number of rows dropped and whether this call reached the end of the index.
+// accepts, given the proposal's status and the row's message key. The cursor
+// wraps, so repeated calls cover every row. Returns the number of rows dropped
+// and whether this call reached the end of the index.
 fn prune_rows(
     deps: DepsMut,
     batch: usize,
-    settled: fn(&Status) -> bool,
+    settled: impl Fn(&Status, Option<PayloadKey>) -> bool,
 ) -> StdResult<(usize, bool)> {
     let start = PRUNE_CURSOR.may_load(deps.storage)?.map(Bound::exclusive);
     let entries = INDEXED
@@ -610,7 +611,7 @@ fn prune_rows(
         .collect::<StdResult<Vec<_>>>()?;
     let mut pruned = 0;
     for &(id, key) in &entries {
-        if settled(&load_proposal(deps.as_ref(), id)?.status) {
+        if settled(&load_proposal(deps.as_ref(), id)?.status, key) {
             remove_indexed(deps.storage, id, key);
             pruned += 1;
         }
@@ -930,12 +931,20 @@ pub(crate) fn gate_execution(
             }
         }
     }
-    // Retire a few rows of proposals that can never execute, whatever their
-    // messages. This is what clears a payload with more rows than one
-    // execution reads, including in the default build, which has no
-    // checkpoint. It never drops an executed row, which could be a blocked
-    // proposal that is running in this transaction.
-    prune_rows(deps.branch(), ROWS_PRUNED_PER_EXECUTION, is_dead)?;
+    // Retire a few settled rows, whatever their messages. This is what clears
+    // a payload with more rows than one execution reads, including in the
+    // default build, which has no checkpoint. Rows of proposals that can never
+    // execute go. An executed row goes only when its messages differ from the
+    // running ones: a blocked proposal running in this transaction carries
+    // these messages, so it is never dropped. An executed row with other
+    // messages ran outside this hook, for example under stock code between
+    // two Phoenix builds, and would otherwise refuse every later proposal
+    // with its messages.
+    prune_rows(
+        deps.branch(),
+        ROWS_PRUNED_PER_EXECUTION,
+        |status, row_key| is_dead(status) || (*status == Status::Executed && row_key != Some(key)),
+    )?;
     guard_pinned_config(deps, response)
 }
 
@@ -1149,7 +1158,7 @@ fn migrate_adopted(mut deps: DepsMut, env: Env) -> Result<Response, ContractErro
     let (pruned, prune_complete) = prune_rows(
         deps.branch(),
         PROPOSALS_PER_CHECKPOINT as usize,
-        is_resolved,
+        |status, _| is_resolved(status),
     )?;
     let height = env.block.height;
     let response = contract::migrate(deps.branch(), env, UpstreamMigrate::FromCompatible {})?;

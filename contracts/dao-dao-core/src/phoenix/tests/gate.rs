@@ -219,6 +219,35 @@ fn compatible_migration_pruning_resumes_from_the_saved_cursor() {
 }
 
 #[test]
+fn ordinary_executions_retire_rows_left_by_stock_code_without_another_migration() {
+    // More gated proposals ran under stock code than one migration retires.
+    // The default build has no checkpoint, so ordinary executions must clear
+    // the rest; another migration would also block every open proposal.
+    let batch = PROPOSALS_PER_CHECKPOINT as usize;
+    let ((mut deps, mut env, host), _) = adopted(&vec![Status::Passed; batch + 1]);
+    settle_adoption(&host);
+    for id in 2..=batch as u64 + 2 {
+        set_status(&host, id, Status::Executed);
+    }
+    env.block.height += 1;
+    let response = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&response, "prune_complete"), Some("false"));
+    let left = batch as u64 + 2;
+    assert_eq!(gated(&deps), vec![left]);
+
+    env.block.height += 1;
+    let repeated = msgs_of(&host, left);
+    // Until it is retired, the leftover row refuses its own payload.
+    assert!(hook(deps.as_mut(), &env, &repeated).is_err());
+    assert!(hook(deps.as_mut(), &env, &fixture_msg("unrelated")).is_ok());
+    assert!(gated(&deps).is_empty());
+    let fresh = push(&host, env.block.height, Status::Executed);
+    set_msgs(&host, fresh, &repeated);
+    env.block.height += 1;
+    assert!(hook(deps.as_mut(), &env, &repeated).is_ok());
+}
+
+#[test]
 fn settled_gated_proposals_are_dropped_by_a_proposal_with_the_same_messages() {
     for status in [
         Status::Rejected,
@@ -241,7 +270,7 @@ fn settled_gated_proposals_are_dropped_by_a_proposal_with_the_same_messages() {
 }
 
 #[test]
-fn every_execution_retires_a_few_settled_entries_but_never_an_executed_one() {
+fn every_execution_retires_a_few_settled_entries_but_never_the_running_one() {
     let after_review = vec![Status::Open; 3 * ROWS_PRUNED_PER_EXECUTION];
     let ((mut deps, mut env, host), _) = adopted(&after_review);
     let rows = after_review.len() as u64;
@@ -252,22 +281,21 @@ fn every_execution_retires_a_few_settled_entries_but_never_an_executed_one() {
     assert!(hook(deps.as_mut(), &env, &later).is_ok());
     assert_eq!(gated(&deps).len() as u64, rows);
 
-    // A blocked proposal the module reports as executed keeps its entry: it
-    // may be the one whose execution is about to be refused.
+    // A blocked proposal the module reports as executed, running with its own
+    // messages, is refused rather than retired: it may be the one whose
+    // execution this hook is deciding.
     for id in 2..=rows + 1 {
         set_status(&host, id, Status::Executed);
     }
-    for _ in 0..3 {
-        assert!(hook(deps.as_mut(), &env, &later).is_ok());
-    }
-    assert_eq!(gated(&deps).len() as u64, rows);
     assert!(hook(deps.as_mut(), &env, &msgs_of(&host, 2)).is_err());
+    assert_eq!(gated(&deps).len() as u64, rows);
 
-    // Rejected ones go a batch at a time, and the walk wraps around.
-    for id in 2..=rows + 1 {
+    // Rejected rows, and executed rows whose messages differ from the running
+    // ones, go a batch at a time, and the walk wraps around.
+    for id in 2..=rows / 2 + 1 {
         set_status(&host, id, Status::Rejected);
     }
-    for remaining in [2, 1, 0, 0] {
+    for remaining in [2, 1, 1, 0] {
         assert!(hook(deps.as_mut(), &env, &later).is_ok());
         assert_eq!(
             gated(&deps).len(),

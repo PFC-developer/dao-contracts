@@ -310,51 +310,49 @@ fn fixture() -> (
 
 #[test]
 fn both_removals_set_absolute_three_and_preserve_unrelated_config() {
-    {
-        let (mut deps, env, host, payload) = fixture();
-        let response = migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
-        assert_eq!(response.messages.len(), 3);
-        for (submsg, destination) in response.messages.iter().zip([GROUP, PROPOSAL]) {
-            assert!(matches!(&submsg.msg,
-                CosmosMsg::Wasm(WasmMsg::Execute { contract_addr, funds, .. })
-                if contract_addr == destination && funds.is_empty()
-            ));
-        }
-        let CosmosMsg::Wasm(WasmMsg::Execute { msg, .. }) = &response.messages[0].msg else {
-            panic!()
-        };
-        assert_eq!(
-            from_json::<GroupExecute>(msg).unwrap(),
-            GroupExecute::UpdateMembers {
-                add: vec![],
-                remove: vec![roster::MEMBERS[0].to_owned()],
-            }
-        );
-        let CosmosMsg::Wasm(WasmMsg::Execute { msg, .. }) = &response.messages[1].msg else {
-            panic!()
-        };
-        let mut expected = host.borrow().config.clone();
-        expected.threshold = Threshold::AbsoluteCount {
-            threshold: Uint128::new(75),
-        };
-        assert_eq!(
-            from_json::<ProposalExecute>(msg).unwrap(),
-            ProposalExecute::UpdateConfig(expected)
-        );
-        assert_eq!(
-            response.messages[2].msg,
-            CosmosMsg::Wasm(WasmMsg::UpdateAdmin {
-                contract_addr: CORE.to_owned(),
-                admin: GOV.to_owned(),
-            })
-        );
-        assert_eq!(ADMIN.load(&deps.storage).unwrap().as_str(), CORE);
-        assert_eq!(
-            get_contract_version(&deps.storage).unwrap().version,
-            contract::CONTRACT_VERSION
-        );
-        assert!(migrate(deps.as_mut(), env, payload).is_err());
+    let (mut deps, env, host, payload) = fixture();
+    let response = migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
+    assert_eq!(response.messages.len(), 3);
+    for (submsg, destination) in response.messages.iter().zip([GROUP, PROPOSAL]) {
+        assert!(matches!(&submsg.msg,
+            CosmosMsg::Wasm(WasmMsg::Execute { contract_addr, funds, .. })
+            if contract_addr == destination && funds.is_empty()
+        ));
     }
+    let CosmosMsg::Wasm(WasmMsg::Execute { msg, .. }) = &response.messages[0].msg else {
+        panic!()
+    };
+    assert_eq!(
+        from_json::<GroupExecute>(msg).unwrap(),
+        GroupExecute::UpdateMembers {
+            add: vec![],
+            remove: vec![roster::MEMBERS[0].to_owned()],
+        }
+    );
+    let CosmosMsg::Wasm(WasmMsg::Execute { msg, .. }) = &response.messages[1].msg else {
+        panic!()
+    };
+    let mut expected = host.borrow().config.clone();
+    expected.threshold = Threshold::AbsoluteCount {
+        threshold: Uint128::new(75),
+    };
+    assert_eq!(
+        from_json::<ProposalExecute>(msg).unwrap(),
+        ProposalExecute::UpdateConfig(expected)
+    );
+    assert_eq!(
+        response.messages[2].msg,
+        CosmosMsg::Wasm(WasmMsg::UpdateAdmin {
+            contract_addr: CORE.to_owned(),
+            admin: GOV.to_owned(),
+        })
+    );
+    assert_eq!(ADMIN.load(&deps.storage).unwrap().as_str(), CORE);
+    assert_eq!(
+        get_contract_version(&deps.storage).unwrap().version,
+        contract::CONTRACT_VERSION
+    );
+    assert!(migrate(deps.as_mut(), env, payload).is_err());
 }
 
 #[test]

@@ -385,9 +385,11 @@ fn current_roster(deps: Deps) -> StdResult<Vec<Member>> {
     }
 }
 
-/// Whether the proposal module holds the threshold adoption sets. The Phoenix
-/// build pins it, so unlike the roster it does not move under later
-/// governance.
+/// Whether the proposal module holds the threshold adoption sets. Unlike the
+/// roster, which governance may rotate after adoption, the threshold is part
+/// of the adopted configuration. The rotation build refuses any batch that
+/// moves it. The default build does not guard it, so a board proposal can move
+/// it and another can restore it.
 fn holds_adopted_threshold(deps: Deps) -> StdResult<bool> {
     let cfg: ProposalConfig = deps
         .querier
@@ -1117,7 +1119,10 @@ pub(crate) fn guard_reply(_deps: DepsMut, _env: &Env, _id: u64) -> StdResult<Opt
 
 /// Resume Phoenix with the existing bindings and any roster adopted since
 /// the original migration. A fresh boundary covers unresolved proposals made
-/// since the last boundary, including any opened under stock code.
+/// since the last boundary, including any opened under stock code. Every
+/// proposal still unresolved at the migration height is blocked for good, so
+/// a build upgrade also ends the board's in-flight proposals. A core whose
+/// threshold was moved off the adopted value is refused; restore it first.
 fn migrate_adopted(mut deps: DepsMut, env: Env) -> Result<Response, ContractError> {
     let boundary = BOUNDARY
         .may_load(deps.storage)?
@@ -1195,7 +1200,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
     // Adoption leaves its boundary in storage and nothing removes it, so a
     // stored boundary means adoption ran, whatever the roster now looks like:
     // governance can rotate members afterwards, even back to the reviewed
-    // four. The pinned threshold tells an adopted core from one whose
+    // four. The adopted threshold tells an adopted core from one whose
     // adoption was undone. That core's gated-proposal index is stale and no
     // message removes it, so adoption is refused for good rather than run
     // over it.

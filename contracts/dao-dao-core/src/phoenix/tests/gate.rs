@@ -149,6 +149,36 @@ fn adoption_without_unresolved_proposals_reports_none() {
 }
 
 #[test]
+fn from_compatible_gates_unresolved_proposals_from_the_stock_interval() {
+    let ((mut deps, mut env, host), _) = adopted(&[Status::Open]);
+    settle_adoption(&host);
+    set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.1").unwrap();
+    env.block.height += 10;
+    push(&host, env.block.height - 1, Status::Executed);
+    let stale = push(&host, env.block.height - 1, Status::Passed);
+
+    let response = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(attribute(&response, "gated_proposals"), Some("4"));
+    assert_eq!(gated(&deps), vec![2, stale]);
+    assert_eq!(cursor(&deps), stale);
+
+    let same_block = push(&host, env.block.height, Status::Open);
+    env.block.height += 1;
+    let fresh = push(&host, env.block.height, Status::Executed);
+    assert!(hook(deps.as_mut(), &env, &msgs_of(&host, fresh)).is_ok());
+    assert_eq!(gated(&deps), vec![2, stale, same_block]);
+
+    set_status(&host, stale, Status::Executed);
+    let error = hook(deps.as_mut(), &env, &msgs_of(&host, stale))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("proposal 4 predates the membership"),
+        "{error}"
+    );
+}
+
+#[test]
 fn settled_gated_proposals_are_dropped_by_a_proposal_with_the_same_messages() {
     for status in [
         Status::Rejected,

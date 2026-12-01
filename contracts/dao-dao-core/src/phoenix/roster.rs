@@ -1,9 +1,8 @@
 //! The reviewed director roster, fixed when this build is made.
 //!
-//! Adoption removes [`OUTGOING`] and keeps every other seat. The migration
-//! message carries no addresses, so a proposal payload cannot redirect the
-//! migration to a different roster. A roster that changes during the vote
-//! makes adoption fail instead of removing someone else.
+//! Adoption requires this exact roster and removes [`OUTGOING`]. Optional
+//! governance changes can change the remaining seats. A roster that changes
+//! during the vote makes adoption fail.
 
 /// The director seats at the review snapshot, from the DAO's membership
 /// list (`ListMembers`, four seats of weight 25) cross-checked against the

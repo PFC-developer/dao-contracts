@@ -2923,6 +2923,7 @@
     "description": "This contract is built in two forms: the default build, and the build with the `phoenix-rotation` feature, which adds the host-authorized governance controls. The Phoenix address uses a one-time adoption; other DAO instances accept the upstream migration messages.\n\nThe migration must be the adoption proposal's last message. The outgoing code dispatches anything placed after it, under none of this contract's checks.",
     "oneOf": [
       {
+        "description": "On Phoenix, resume an adopted core and set a new proposal boundary. Unresolved proposals from before the new boundary stay blocked.",
         "type": "object",
         "required": [
           "from_compatible"
@@ -2967,7 +2968,7 @@
         "additionalProperties": false
       },
       {
-        "description": "One-time adoption for the Phoenix core. The director roster is fixed by this build (`roster::MEMBERS`): the message carries no addresses, so a proposal cannot redirect the removal. Whether adoption is still needed is read from the stored roster and the proposal threshold, not from the reported contract version.",
+        "description": "One-time adoption for the Phoenix core. The director roster is fixed by this build (`roster::MEMBERS`), including the required removal. The stored roster and proposal threshold determine whether adoption is still needed.",
         "type": "object",
         "required": [
           "adopt_phoenix4856"

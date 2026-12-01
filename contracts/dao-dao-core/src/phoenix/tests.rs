@@ -452,17 +452,19 @@ fn settle_adoption(host: &Rc<RefCell<Host>>) {
 fn adopted_core_moves_between_builds_with_from_compatible() {
     // Adopted, then moved to stock 2.7.1, then back to this build. Also the
     // path from one Phoenix build to a patched one.
-    let (mut deps, env, host, payload) = fixture();
+    let (mut deps, mut env, host, payload) = fixture();
     migrate(deps.as_mut(), env.clone(), payload.clone()).unwrap();
     settle_adoption(&host);
-    let boundary = BOUNDARY.load(&deps.storage).unwrap();
+    let mut boundary = BOUNDARY.load(&deps.storage).unwrap();
     set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.1").unwrap();
+    env.block.height += 10;
     let response = migrate(deps.as_mut(), env.clone(), MigrateMsg::FromCompatible {}).unwrap();
     assert!(response.messages.is_empty());
     assert_eq!(
         get_contract_version(&deps.storage).unwrap().version,
         contract::CONTRACT_VERSION
     );
+    boundary.height = env.block.height;
     assert_eq!(BOUNDARY.load(&deps.storage).unwrap(), boundary);
     // Adoption itself still runs only once.
     let error = migrate(deps.as_mut(), env.clone(), payload)
@@ -499,6 +501,45 @@ fn from_compatible_refuses_unadopted_or_undone_cores() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("stale adoption boundary"), "{error}");
+}
+
+#[test]
+fn from_compatible_checks_live_bindings_before_updating_state() {
+    for (binding, expected_error) in [
+        ("voting", "unexpected voting module"),
+        ("proposal", "unexpected proposal modules"),
+        ("group admin", "core must administer group membership"),
+        ("core admin", "unexpected core admin"),
+        ("nomination", "unexpected core admin"),
+    ] {
+        let (mut deps, mut env, host, payload) = fixture();
+        migrate(deps.as_mut(), env.clone(), payload).unwrap();
+        settle_adoption(&host);
+        set_contract_version(&mut deps.storage, contract::CONTRACT_NAME, "2.7.1").unwrap();
+        let before = get_contract_version(&deps.storage).unwrap();
+        let boundary = BOUNDARY.load(&deps.storage).unwrap();
+        match binding {
+            "voting" => VOTING_MODULE
+                .save(&mut deps.storage, &Addr::unchecked("fixture-voting"))
+                .unwrap(),
+            "proposal" => PROPOSAL_MODULES.remove(&mut deps.storage, Addr::unchecked(PROPOSAL)),
+            "group admin" => host.borrow_mut().group_admin = GOV.to_owned(),
+            "core admin" => ADMIN
+                .save(&mut deps.storage, &Addr::unchecked("fixture-admin"))
+                .unwrap(),
+            "nomination" => NOMINATED_ADMIN
+                .save(&mut deps.storage, &Addr::unchecked("fixture-nominee"))
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        env.block.height += 1;
+        let error = migrate(deps.as_mut(), env, MigrateMsg::FromCompatible {})
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected_error), "{binding}: {error}");
+        assert_eq!(get_contract_version(&deps.storage).unwrap(), before);
+        assert_eq!(BOUNDARY.load(&deps.storage).unwrap(), boundary);
+    }
 }
 
 #[test]

@@ -93,16 +93,17 @@ const GUARDED_BATCH: Item<GuardedBatch> = Item::new("phoenix_guarded_batch_v1");
 /// checks.
 #[cw_serde]
 pub enum MigrateMsg {
+    /// On Phoenix, resume an adopted core and set a new proposal boundary.
+    /// Unresolved proposals from before the new boundary stay blocked.
     FromCompatible {},
     FromV1 {
         dao_uri: Option<String>,
         params: Option<dao_interface::migrate_msg::MigrateParams>,
     },
     /// One-time adoption for the Phoenix core. The director roster is fixed
-    /// by this build (`roster::MEMBERS`): the message carries no addresses, so
-    /// a proposal cannot redirect the removal. Whether adoption is still
-    /// needed is read from the stored roster and the proposal threshold, not
-    /// from the reported contract version.
+    /// by this build (`roster::MEMBERS`), including the required removal.
+    /// The stored roster and proposal threshold determine whether adoption
+    /// is still needed.
     AdoptPhoenix4856 {
         /// The proposal module configuration at the review snapshot.
         expected_proposal_config: ProposalConfig,
@@ -384,41 +385,6 @@ fn current_roster(deps: Deps) -> StdResult<Vec<Member>> {
     }
 }
 
-/// Whether the stored configuration still needs adoption.
-enum AdoptionState {
-    /// The reviewed pre-adoption roster is in place.
-    Needed,
-    /// Adoption already removed the outgoing seat and set the 75-weight threshold.
-    Applied,
-}
-
-/// Reads the configuration the DAO enforces. The reported contract version is
-/// deliberately not consulted: a rollback leaves it stale and any code can set
-/// it, while the stored roster and the proposal threshold are what governance
-/// actually uses.
-fn adoption_state(deps: Deps) -> StdResult<AdoptionState> {
-    let roster = current_roster(deps)?;
-    let outgoing = deps.api.addr_validate(roster::OUTGOING)?.into_string();
-    let mut expected = roster::MEMBERS
-        .iter()
-        .map(|addr| deps.api.addr_validate(addr).map(Addr::into_string))
-        .collect::<StdResult<Vec<_>>>()?;
-    expected.sort_unstable();
-    let mut actual: Vec<_> = roster.iter().map(|member| member.addr.clone()).collect();
-    actual.sort_unstable();
-    if actual == expected {
-        return Ok(AdoptionState::Needed);
-    }
-    let applied =
-        roster.iter().all(|member| member.addr != outgoing) && holds_adopted_threshold(deps)?;
-    if applied {
-        return Ok(AdoptionState::Applied);
-    }
-    Err(StdError::generic_err(
-        "configuration is neither the reviewed pre-adoption state nor adopted",
-    ))
-}
-
 /// Whether the proposal module holds the threshold adoption sets. The Phoenix
 /// build pins it, so unlike the roster it does not move under later
 /// governance.
@@ -430,29 +396,26 @@ fn holds_adopted_threshold(deps: Deps) -> StdResult<bool> {
         && matches!(cfg.threshold, Threshold::AbsoluteCount { threshold } if threshold == YES_WEIGHT))
 }
 
-fn check_roster(deps: Deps, height: u64, outgoing: &str) -> StdResult<()> {
+fn check_adoption_roster(deps: Deps, height: u64) -> StdResult<()> {
     let mut expected = roster::MEMBERS
         .iter()
         .map(|addr| deps.api.addr_validate(addr).map(Addr::into_string))
         .collect::<StdResult<Vec<_>>>()?;
     expected.sort_unstable();
-    require(
-        !expected.windows(2).any(|pair| pair[0] == pair[1]),
-        "duplicate member in reviewed roster",
-    )?;
-    let outgoing = deps.api.addr_validate(outgoing)?.into_string();
-    require(
-        expected.contains(&outgoing),
-        "outgoing not in reviewed roster",
-    )?;
     let mut actual = current_roster(deps)?;
     actual.sort_unstable_by(|a, b| a.addr.cmp(&b.addr));
+    if !actual.iter().map(|member| &member.addr).eq(&expected) {
+        let message = if actual.iter().all(|member| member.addr != roster::OUTGOING)
+            && holds_adopted_threshold(deps)?
+        {
+            "Phoenix already adopted"
+        } else {
+            "configuration is neither the reviewed pre-adoption state nor adopted"
+        };
+        return Err(StdError::generic_err(message));
+    }
     require(
-        actual.len() == expected.len()
-            && actual
-                .iter()
-                .zip(&expected)
-                .all(|(a, e)| a.addr == *e && a.weight == SEAT_WEIGHT),
+        actual.iter().all(|member| member.weight == SEAT_WEIGHT),
         "current roster or weights changed",
     )?;
     let total: TotalWeightResponse = deps.querier.query_wasm_smart(
@@ -1152,33 +1115,36 @@ pub(crate) fn guard_reply(_deps: DepsMut, _env: &Env, _id: u64) -> StdResult<Opt
     Ok(None)
 }
 
-/// `from_compatible` on Phoenix: allowed only for a core that adoption has
-/// already run on and whose proposal module still holds the adopted
-/// threshold. Adoption's boundary is in storage (nothing removes it). That
-/// covers an upgrade to a patched Phoenix build and a return from stock code.
-/// Only the reported version changes; no Phoenix action runs. A core that was
-/// never adopted still has to go through `adopt_phoenix4856`, and one whose
-/// threshold was moved off the pinned value is refused.
-///
-/// The roster is deliberately not consulted. After adoption, governance can
-/// rotate members on this build (`SendAsDao`, board proposals), including
-/// re-seating the outgoing address or returning to the original four seats.
-/// Gating the build upgrade on the roster would trap such a core on its
-/// current code: neither `from_compatible` nor adoption would accept it.
-fn migrate_adopted(deps: DepsMut, env: Env) -> Result<Response, ContractError> {
-    require(
-        BOUNDARY.may_load(deps.storage)?.is_some(),
-        "Phoenix requires adopt_phoenix4856",
-    )?;
+/// Resume Phoenix with the existing bindings and any roster adopted since
+/// the original migration. A fresh boundary covers unresolved proposals made
+/// since the last boundary, including any opened under stock code.
+fn migrate_adopted(mut deps: DepsMut, env: Env) -> Result<Response, ContractError> {
+    let boundary = BOUNDARY
+        .may_load(deps.storage)?
+        .ok_or_else(|| StdError::generic_err("Phoenix requires adopt_phoenix4856"))?;
     let _config: dao_interface::state::Config = CONFIG.load(deps.storage)?;
+    check_binding(deps.as_ref(), &env)?;
+    check_proposal_module(deps.as_ref())?;
+    require(
+        ADMIN.load(deps.storage)?.as_str() == CORE
+            && NOMINATED_ADMIN.may_load(deps.storage)?.is_none(),
+        "unexpected core admin",
+    )?;
     require(
         holds_adopted_threshold(deps.as_ref())?,
         "adopted threshold was undone",
     )?;
-    Ok(
-        contract::migrate(deps, env, UpstreamMigrate::FromCompatible {})?
-            .add_attribute("action", "migrate_adopted_phoenix"),
-    )
+    let checked = boundary.proposal_count;
+    let planned = plan_boundary_within(deps.as_ref(), checked, checked, true)?;
+    let height = env.block.height;
+    let response = contract::migrate(deps.branch(), env, UpstreamMigrate::FromCompatible {})?;
+    let gated = planned.save(deps.storage, height)?;
+    Ok(gated_attribute(
+        response
+            .add_attribute("action", "migrate_adopted_phoenix")
+            .add_attribute("membership_boundary", height.to_string()),
+        &gated,
+    ))
 }
 
 /// Dispatch using the host-provided contract address. A normal migration
@@ -1241,15 +1207,6 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         };
         return Err(StdError::generic_err(message).into());
     }
-    // Without a boundary, adoption is decided from the configuration the DAO
-    // enforces: the stored roster and the proposal module's threshold. A
-    // reported version does not decide it.
-    match adoption_state(deps.as_ref())? {
-        AdoptionState::Needed => {}
-        AdoptionState::Applied => {
-            return Err(StdError::generic_err("Phoenix already adopted").into())
-        }
-    }
     check_binding(deps.as_ref(), &env)?;
     let info = deps.querier.query_wasm_contract_info(CORE)?;
     require(
@@ -1259,6 +1216,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         "unexpected core admin",
     )?;
     check_proposal_module(deps.as_ref())?;
+    check_adoption_roster(deps.as_ref(), env.block.height)?;
     check_reviewed_hooks(
         deps.as_ref(),
         &expected_proposal_hooks,
@@ -1280,8 +1238,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, Con
         group_hooks(deps.as_ref())? == expected_group_hooks,
         "group hooks differ from review",
     )?;
-    let outgoing = deps.api.addr_validate(roster::OUTGOING)?.into_string();
-    check_roster(deps.as_ref(), env.block.height, &outgoing)?;
+    let outgoing = roster::OUTGOING.to_owned();
     let mut cfg: ProposalConfig = deps
         .querier
         .query_wasm_smart(PROPOSAL, &ProposalQuery::Config {})?;

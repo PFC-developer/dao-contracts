@@ -84,6 +84,9 @@ pub enum ExecuteMsg {
 
 ## Phoenix adoption builds
 
+See [Rebuild and verify Phoenix-1 code 4112](REBUILD-4112.md) for the
+governance build commands and a byte-for-byte check against the deployed Wasm.
+
 On `phoenix-1`, the Phoenix multisig address uses the one-time
 `adopt_phoenix4856` migration. Adoption checks the current DAO/module
 bindings, membership and proposal state when the message executes. An
